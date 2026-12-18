@@ -1,0 +1,246 @@
+/// One RESP2 or RESP3 value: a reply, or an element of one.
+///
+/// Text-like values keep their bytes as the server sent them, which need not be UTF-8: `bytes()` gives them, and
+/// `text()` gives them as text when they are UTF-8. A map is a flat list of keys and values, alternating. RESP3
+/// attributes (`|`) are skipped: the value they annotate is kept.
+public enum RedisValue {
+    /// `+OK`: a short status text.
+    Simple(Vector<u8>),
+    /// `-ERR …` or a RESP3 blob error (`!`): the message, starting with the error's kind (`ERR`, `WRONGTYPE`, …).
+    Error(Vector<u8>),
+    /// `:42`.
+    Integer(i64),
+    /// `$5 hello`: a binary-safe string.
+    Bulk(Vector<u8>),
+    /// `*N …`: the elements.
+    Array(Vector<RedisValue>),
+    /// RESP2's null bulk string (`$-1`) and null array (`*-1`), and RESP3's null (`_`).
+    Null,
+    /// RESP3 `%`: keys and values alternating, `[k0, v0, k1, v1, …]`.
+    Map(Vector<RedisValue>),
+    /// RESP3 `~`: the members.
+    Set(Vector<RedisValue>),
+    /// RESP3 `,`: a double, `inf`, `-inf` or `nan` included.
+    Double(f64),
+    /// RESP3 `#t` and `#f`.
+    Boolean(bool),
+    /// RESP3 `(`: an integer too large for 64 bits, as its decimal digits (with a leading `-` when negative).
+    BigNumber(Vector<u8>),
+    /// RESP3 `=`: text with its three-letter format (`txt`, `mkd`): the format, then the text.
+    Verbatim(Vector<u8>, Vector<u8>),
+    /// RESP3 `>`: an out-of-band message, such as a pub/sub message or a client-side caching invalidation.
+    Push(Vector<RedisValue>),
+}
+
+impl RedisValue {
+    /// Whether this is a null.
+    public fn isNull(borrow this) -> bool {
+        match (this) {
+            RedisValue.Null => { return true; }
+            _ => { return false; }
+        }
+    }
+
+    /// Whether this is an error reply.
+    public fn isError(borrow this) -> bool {
+        match (this) {
+            RedisValue.Error(_) => { return true; }
+            _ => { return false; }
+        }
+    }
+
+    /// The bytes of a simple string, bulk string, verbatim string (its text, without the format), big number or
+    /// error; `null` for the other types.
+    public fn bytes(borrow this) -> Slice<u8>? {
+        match (this) {
+            RedisValue.Simple(b) => { return b.view(); }
+            RedisValue.Bulk(b) => { return b.view(); }
+            RedisValue.Error(b) => { return b.view(); }
+            RedisValue.BigNumber(b) => { return b.view(); }
+            RedisValue.Verbatim(_, t) => { return t.view(); }
+            _ => { return null; }
+        }
+    }
+
+    /// `bytes()` as text; `null` for other types, or bytes that are not UTF-8.
+    public fn text(borrow this) -> StringView? {
+        let b = this.bytes()?;
+        return StringView.fromUtf8(b);
+    }
+
+    /// An integer, or a simple or bulk string, big number or double that holds one exactly; `null` otherwise. RESP2
+    /// sends some numbers as bulk strings (`ZSCORE`, `INCRBYFLOAT`), so this reads a reply the same in both.
+    public fn integer(borrow this) -> i64? {
+        match (this) {
+            RedisValue.Integer(n) => { return n; }
+            RedisValue.Boolean(b) => { return if (b) 1 else 0; }
+            RedisValue.Double(d) => {
+                let n = checkedTruncate<i64>(d)?;
+                return if (round<f64>(n) == d) Some(n) else null;
+            }
+            _ => {}
+        }
+        let b = this.bytes()?;
+        if (this.isError()) {
+            return null;
+        }
+        return b.parseInt<i64>();
+    }
+
+    /// A double, an integer, or a simple or bulk string that holds a number (`inf`, `-inf` and `nan` too); `null`
+    /// otherwise.
+    public fn double(borrow this) -> f64? {
+        match (this) {
+            RedisValue.Double(d) => { return d; }
+            RedisValue.Integer(n) => { return round<f64>(n); }
+            _ => {}
+        }
+        if (this.isError()) {
+            return null;
+        }
+        let b = this.bytes()?;
+        return parseDouble(b);
+    }
+
+    /// A RESP3 boolean, or an integer 0 or 1 as RESP2 gives one; `null` otherwise.
+    public fn boolean(borrow this) -> bool? {
+        match (this) {
+            RedisValue.Boolean(b) => { return b; }
+            RedisValue.Integer(n) => {
+                if (n == 0) {
+                    return false;
+                }
+                if (n == 1) {
+                    return true;
+                }
+                return null;
+            }
+            _ => { return null; }
+        }
+    }
+
+    /// The elements of an array, set, push or map (keys and values alternating); `null` for the other types.
+    public fn items(borrow this) -> Slice<RedisValue>? {
+        match (this) {
+            RedisValue.Array(v) => { return v.view(); }
+            RedisValue.Set(v) => { return v.view(); }
+            RedisValue.Push(v) => { return v.view(); }
+            RedisValue.Map(v) => { return v.view(); }
+            _ => { return null; }
+        }
+    }
+
+    /// Whether this is a simple string equal to `status`, such as `OK` or `QUEUED`.
+    public fn isStatus(borrow this, status: StringView) -> bool {
+        match (this) {
+            RedisValue.Simple(b) => { return b.view() == status.bytes(); }
+            _ => { return false; }
+        }
+    }
+
+    /// The value in a map (or an array of keys and values alternating, as RESP2 sends `HGETALL` and `HELLO`) whose
+    /// key is the text `key`, or an integer written as `key`; `null` when there is none.
+    public fn field(borrow this, key: StringView) -> borrow RedisValue? {
+        let all = this.items()?;
+        let number = key.parseInt<i64>();
+        var at: usize = 0;
+        while (at + 1 < all.length) {
+            match (borrow all[at]) {
+                RedisValue.Integer(n) => {
+                    if (number == Some(n)) {
+                        return borrow all[at + 1];
+                    }
+                }
+                _ => {
+                    match (all[at].bytes()) {
+                        Some(k) => {
+                            if (k == key.bytes()) {
+                                return borrow all[at + 1];
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+            at += 2;
+        }
+        return null;
+    }
+
+    /// The bytes of a string-like value, moved out: `bytes()` without a copy. `null` for the other types.
+    public fn intoBytes(this) -> Vector<u8>? {
+        match (this) {
+            RedisValue.Simple(b) => { return b; }
+            RedisValue.Bulk(b) => { return b; }
+            RedisValue.Error(b) => { return b; }
+            RedisValue.BigNumber(b) => { return b; }
+            RedisValue.Verbatim(_, t) => { return t; }
+            _ => { return null; }
+        }
+    }
+
+    /// The elements of an array, set, push or map, moved out. `null` for the other types.
+    public fn intoItems(this) -> Vector<RedisValue>? {
+        match (this) {
+            RedisValue.Array(v) => { return v; }
+            RedisValue.Set(v) => { return v; }
+            RedisValue.Push(v) => { return v; }
+            RedisValue.Map(v) => { return v; }
+            _ => { return null; }
+        }
+    }
+
+    /// A copy of this value.
+    public fn copy(borrow this) -> Result<RedisValue, AllocError> {
+        match (this) {
+            RedisValue.Simple(b) => { return Ok(RedisValue.Simple(copyBytes(b.view())?)); }
+            RedisValue.Error(b) => { return Ok(RedisValue.Error(copyBytes(b.view())?)); }
+            RedisValue.Integer(n) => { return Ok(RedisValue.Integer(n)); }
+            RedisValue.Bulk(b) => { return Ok(RedisValue.Bulk(copyBytes(b.view())?)); }
+            RedisValue.Array(v) => { return Ok(RedisValue.Array(copyAll(v.view())?)); }
+            RedisValue.Null => { return Ok(RedisValue.Null); }
+            RedisValue.Map(v) => { return Ok(RedisValue.Map(copyAll(v.view())?)); }
+            RedisValue.Set(v) => { return Ok(RedisValue.Set(copyAll(v.view())?)); }
+            RedisValue.Double(d) => { return Ok(RedisValue.Double(d)); }
+            RedisValue.Boolean(b) => { return Ok(RedisValue.Boolean(b)); }
+            RedisValue.BigNumber(b) => { return Ok(RedisValue.BigNumber(copyBytes(b.view())?)); }
+            RedisValue.Verbatim(f, t) => {
+                return Ok(RedisValue.Verbatim(copyBytes(f.view())?, copyBytes(t.view())?));
+            }
+            RedisValue.Push(v) => { return Ok(RedisValue.Push(copyAll(v.view())?)); }
+        }
+    }
+}
+
+fn copyBytes(bytes: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend(bytes)?;
+    return Ok(out);
+}
+
+fn copyAll(values: Slice<RedisValue>) -> Result<Vector<RedisValue>, AllocError> {
+    var out = Vector<RedisValue>.create();
+    for (v in values) {
+        out.push(v.copy()?)?;
+    }
+    return Ok(out);
+}
+
+/// A double as Redis writes one: a decimal number, or `inf`, `-inf`, `+inf` or `nan` in any case.
+fn parseDouble(b: Slice<u8>) -> f64? {
+    match (StringView.fromUtf8(b)) {
+        Some(t) => {
+            if (t.equalsIgnoreAsciiCase("inf") || t.equalsIgnoreAsciiCase("+inf")) {
+                return 1.0 / 0.0;
+            }
+            if (t.equalsIgnoreAsciiCase("-inf")) {
+                return -1.0 / 0.0;
+            }
+            if (t.equalsIgnoreAsciiCase("nan") || t.equalsIgnoreAsciiCase("-nan")) {
+                return 0.0 / 0.0;
+            }
+            return t.parseFloat<f64>();
+        }
+        null => { return null; }
+    }
+}

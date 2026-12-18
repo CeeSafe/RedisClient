@@ -1,0 +1,468 @@
+import ceetls_tls.TlsConfig;
+
+/// The default connect timeout, in milliseconds: DNS, TCP, TLS and the handshake's commands together.
+const DEFAULT_CONNECT_MILLIS: u64 = 5000;
+
+/// Which RESP version a connection speaks.
+public enum RedisProtocol {
+    /// RESP3 when the server has it (`HELLO 3`, Redis 6 and later), RESP2 otherwise. The default.
+    Auto,
+    /// RESP2 only: no `HELLO`, `AUTH` and `CLIENT SETNAME` as separate commands.
+    Resp2,
+    /// RESP3 only: a server without `HELLO 3` fails the connect.
+    Resp3,
+}
+
+/// Where and how to connect. Build one with `create` or `parse`, then share it: `RedisConnection.connect` only
+/// borrows it, and its TLS configuration (with the trusted roots already loaded) serves every connection.
+public struct RedisConfig {
+    private hostName: String;
+    private portNumber: u16;
+    /// A Unix domain socket's path, used instead of the host and port when not empty.
+    private socketPath: String;
+    private userName: String;
+    private secret: String;
+    private hasPassword: bool;
+    private databaseIndex: u32;
+    private name: String;
+    private tlsConfig: TlsConfig?;
+    private tlsServerName: String;
+    private connectMillis: u64;
+    private commandMillis: u64;
+    private resp: RedisProtocol;
+
+    /// A configuration for `host`:6379, database 0, without TLS or credentials.
+    public fn create(host: StringView, port: u16) -> Result<RedisConfig, RedisError> {
+        var config = RedisConfig.empty();
+        allocated(config.hostName.append(host))?;
+        config.portNumber = port;
+        return Ok(config);
+    }
+
+    /// A configuration for the Unix domain socket at `path` (Redis's `unixsocket`), database 0, without
+    /// credentials. Such a connection has no TLS.
+    public fn unixSocket(path: StringView) -> Result<RedisConfig, RedisError> {
+        if (path.length == 0) {
+            return Err(RedisError.Config);
+        }
+        var config = RedisConfig.empty();
+        allocated(config.socketPath.append(path))?;
+        allocated(config.hostName.append("localhost"))?;
+        return Ok(config);
+    }
+
+    fn empty() -> RedisConfig => RedisConfig {
+        hostName: String.create(),
+        portNumber: 6379,
+        socketPath: String.create(),
+        userName: String.create(),
+        secret: String.create(),
+        hasPassword: false,
+        databaseIndex: 0,
+        name: String.create(),
+        tlsConfig: null,
+        tlsServerName: String.create(),
+        connectMillis: DEFAULT_CONNECT_MILLIS,
+        commandMillis: 0,
+        resp: RedisProtocol.Auto,
+    };
+
+    /// Reads a URL: `redis://[[user]:password@]host[:port][/db][?option=value&…]`, or `rediss://` for TLS.
+    ///
+    /// - The host may be a name, an IPv4 address or a bracketed IPv6 address (`[::1]`); it defaults to `127.0.0.1`,
+    ///   and the port to 6379.
+    /// - `redis://:secret@host` gives a password alone (`AUTH secret`); `redis://app:secret@host` an ACL user and its
+    ///   password (`AUTH app secret`). Percent-escapes are decoded.
+    /// - The path is the database number, `/2`; `db=2` in the query says the same.
+    /// - Options: `protocol` (`2`, `3`, `resp2`, `resp3`), `client_name` (or `name`), `connect_timeout` and `timeout`
+    ///   (the command timeout), both in seconds with an optional fraction, and for `rediss://`, `insecure=true` (or
+    ///   the fragment `#insecure`), which skips the certificate check. Other options are ignored.
+    /// - `rediss://` checks the server's certificate against Mozilla's roots and its host name; `useTls` takes a
+    ///   private CA.
+    /// - `unix:///run/redis.sock?db=2` (or `redis+unix://`) connects to a Unix domain socket; credentials go before
+    ///   the path (`unix://:secret@/run/redis.sock`) or in the query.
+    /// - In every form, the query's `user` (or `username`) and `password` (or `pass`) give credentials too.
+    public fn parse(url: StringView) -> Result<RedisConfig, RedisError> {
+        var config = RedisConfig.empty();
+        let text = url.trim();
+        var secure = false;
+        var local = false;
+        var rest = text;
+        if (text.startsWith("redis://")) {
+            rest = text[8..];
+        } else if (text.startsWith("rediss://")) {
+            rest = text[9..];
+            secure = true;
+        } else if (text.startsWith("unix://")) {
+            rest = text[7..];
+            local = true;
+        } else if (text.startsWith("redis+unix://")) {
+            rest = text[13..];
+            local = true;
+        } else {
+            return Err(RedisError.Config);
+        }
+        var insecure = false;
+        match (rest.indexOfByte('#')) {
+            Some(f) => {
+                if (rest[f + 1..] == "insecure") {
+                    insecure = true;
+                }
+                rest = rest[0..f];
+            }
+            null => {}
+        }
+        var query = "";
+        match (rest.indexOfByte('?')) {
+            Some(q) => {
+                query = rest[q + 1..];
+                rest = rest[0..q];
+            }
+            null => {}
+        }
+        if (local) {
+            // `[credentials@]/path`: the path is everything after the credentials.
+            var socket = rest;
+            match (rest.indexOfByte('/')) {
+                Some(p) => {
+                    socket = rest[p..];
+                    rest = rest[0..p];
+                    if (rest.endsWith("@")) {
+                        rest = rest[0..rest.length - 1];
+                        config.credentialsFrom(rest)?;
+                    } else if (rest.length > 0) {
+                        return Err(RedisError.Config); // a host: `unix://host/path` is not a socket
+                    }
+                }
+                null => { return Err(RedisError.Config); }
+            }
+            percentDecode(socket, mut config.socketPath)?;
+            allocated(config.hostName.append("localhost"))?;
+            config.options(query)?;
+            return Ok(config);
+        }
+        var path = "";
+        match (rest.indexOfByte('/')) {
+            Some(p) => {
+                path = rest[p + 1..];
+                rest = rest[0..p];
+            }
+            null => {}
+        }
+        match (rest.lastIndexOf("@")) {
+            Some(at) => {
+                config.credentialsFrom(rest[0..at])?;
+                rest = rest[at + 1..];
+            }
+            null => {}
+        }
+        // The host: `[v6]:port`, `name:port`, or either without the port.
+        var host = rest;
+        var port = "";
+        if (rest.startsWith("[")) {
+            let close = match (rest.indexOfByte(']')) {
+                Some(c) => c,
+                null => { return Err(RedisError.Config); }
+            };
+            host = rest[1..close];
+            let after = rest[close + 1..];
+            if (after.length > 0) {
+                if (!after.startsWith(":")) {
+                    return Err(RedisError.Config);
+                }
+                port = after[1..];
+            }
+        } else {
+            match (rest.lastIndexOf(":")) {
+                Some(c) => {
+                    host = rest[0..c];
+                    port = rest[c + 1..];
+                }
+                null => {}
+            }
+        }
+        percentDecode(host, mut config.hostName)?;
+        if (config.hostName.length == 0) {
+            allocated(config.hostName.append("127.0.0.1"))?;
+        }
+        if (port.length > 0) {
+            config.portNumber = parsePort(port)?;
+        }
+        if (path.length > 0) {
+            config.databaseIndex = parseDatabase(path)?;
+        }
+        if (config.options(query)?) {
+            insecure = true;
+        }
+        if (secure) {
+            var tls = match (TlsConfig.client()) {
+                Ok(t) => t,
+                Err(e) => { return Err(RedisError.Tls(e)); }
+            };
+            if (insecure) {
+                tls.verifyPeer(false);
+            }
+            config.tlsConfig = tls;
+        }
+        return Ok(config);
+    }
+
+    /// `user:password` or `user` from a URL, percent-decoded.
+    fn credentialsFrom(borrow mut this, credentials: StringView) -> Result<void, RedisError> {
+        match (credentials.splitOnce(":")) {
+            Some(halves) => {
+                percentDecode(halves.left, mut this.userName)?;
+                percentDecode(halves.right, mut this.secret)?;
+                this.hasPassword = true;
+            }
+            null => { percentDecode(credentials, mut this.userName)?; }
+        }
+        return Ok();
+    }
+
+    /// Applies a URL's query; true for `insecure=true`.
+    fn options(borrow mut this, query: StringView) -> Result<bool, RedisError> {
+        var insecure = false;
+        for (pair in query.split("&")) {
+            if (pair.length == 0) {
+                continue;
+            }
+            match (pair.splitOnce("=")) {
+                Some(kv) => {
+                    var value = String.create();
+                    percentDecode(kv.right, mut value)?;
+                    if (this.option(kv.left, value.view())?) {
+                        insecure = true;
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok(insecure);
+    }
+
+    /// Applies one query option; true for `insecure=true`.
+    fn option(borrow mut this, key: StringView, value: StringView) -> Result<bool, RedisError> {
+        if (key == "user" || key == "username") {
+            this.userName.clear();
+            allocated(this.userName.append(value))?;
+        } else if (key == "password" || key == "pass") {
+            this.secret.clear();
+            allocated(this.secret.append(value))?;
+            this.hasPassword = true;
+        } else if (key == "db") {
+            this.databaseIndex = parseDatabase(value)?;
+        } else if (key == "protocol") {
+            if (value == "2" || value.equalsIgnoreAsciiCase("resp2")) {
+                this.resp = RedisProtocol.Resp2;
+            } else if (value == "3" || value.equalsIgnoreAsciiCase("resp3")) {
+                this.resp = RedisProtocol.Resp3;
+            } else {
+                return Err(RedisError.Config);
+            }
+        } else if (key == "client_name" || key == "name") {
+            this.name.clear();
+            allocated(this.name.append(value))?;
+        } else if (key == "connect_timeout") {
+            this.connectMillis = parseSeconds(value)?;
+        } else if (key == "timeout") {
+            this.commandMillis = parseSeconds(value)?;
+        } else if (key == "insecure") {
+            return Ok(value == "true" || value == "1" || value == "yes");
+        }
+        return Ok(false);
+    }
+
+    /// Uses TLS with `config`: for a private CA (`trustPem`), a client certificate (`useCertificate`), or
+    /// `verifyPeer(false)`. The server's name is checked against the host, or the name `tlsName` gives.
+    public fn useTls(borrow mut this, config: TlsConfig) {
+        this.tlsConfig = config;
+    }
+
+    /// Turns TLS off.
+    public fn noTls(borrow mut this) {
+        this.tlsConfig = null;
+    }
+
+    /// The name sent with SNI and checked against the server's certificate, when it is not the host's: for a
+    /// connection made to an IP address whose certificate names a host. An empty name sends none and checks none.
+    public fn tlsName(borrow mut this, name: StringView) -> Result<void, RedisError> {
+        this.tlsServerName.clear();
+        return allocated(this.tlsServerName.append(name));
+    }
+
+    /// Authenticates with a password alone (`AUTH password`), as `requirepass` asks.
+    public fn password(borrow mut this, password: StringView) -> Result<void, RedisError> {
+        this.userName.clear();
+        this.secret.clear();
+        this.hasPassword = true;
+        return allocated(this.secret.append(password));
+    }
+
+    /// Authenticates as the ACL user `user` with `password` (`AUTH user password`, Redis 6 and later).
+    public fn credentials(borrow mut this, user: StringView, password: StringView) -> Result<void, RedisError> {
+        this.userName.clear();
+        this.secret.clear();
+        this.hasPassword = true;
+        allocated(this.userName.append(user))?;
+        return allocated(this.secret.append(password));
+    }
+
+    /// Selects database `index` on connect.
+    public fn database(borrow mut this, index: u32) {
+        this.databaseIndex = index;
+    }
+
+    /// Names connections (`CLIENT SETNAME`), as `CLIENT LIST` shows them. The name may not hold spaces.
+    public fn clientName(borrow mut this, name: StringView) -> Result<void, RedisError> {
+        this.name.clear();
+        return allocated(this.name.append(name));
+    }
+
+    /// The connect timeout in milliseconds (5000 by default; 0: none). It covers resolving the name, TCP, TLS and the
+    /// handshake's commands.
+    public fn connectTimeout(borrow mut this, millis: u64) {
+        this.connectMillis = millis;
+    }
+
+    /// The command timeout in milliseconds (0, the default: none): how long a command, pipeline or transaction may
+    /// wait for its reply. A command that times out fails with `Timeout` and leaves the connection `Broken`.
+    /// Blocking commands (`BLPOP`) want none, or one longer than they block for.
+    public fn commandTimeout(borrow mut this, millis: u64) {
+        this.commandMillis = millis;
+    }
+
+    /// Chooses the protocol version (`Auto`, the default, takes RESP3 when the server has it).
+    public fn protocol(borrow mut this, protocol: RedisProtocol) {
+        this.resp = protocol;
+    }
+
+    /// Sets the port.
+    public fn setPort(borrow mut this, port: u16) {
+        this.portNumber = port;
+    }
+
+    /// A copy of this configuration, TLS settings included.
+    public fn clone(borrow this) -> Result<RedisConfig, RedisError> {
+        var copy = RedisConfig.empty();
+        allocated(copy.hostName.append(this.hostName.view()))?;
+        copy.portNumber = this.portNumber;
+        allocated(copy.socketPath.append(this.socketPath.view()))?;
+        allocated(copy.userName.append(this.userName.view()))?;
+        allocated(copy.secret.append(this.secret.view()))?;
+        copy.hasPassword = this.hasPassword;
+        copy.databaseIndex = this.databaseIndex;
+        allocated(copy.name.append(this.name.view()))?;
+        match (borrow this.tlsConfig) {
+            Some(t) => { copy.tlsConfig = t.clone(); }
+            null => {}
+        }
+        allocated(copy.tlsServerName.append(this.tlsServerName.view()))?;
+        copy.connectMillis = this.connectMillis;
+        copy.commandMillis = this.commandMillis;
+        copy.resp = this.resp;
+        return Ok(copy);
+    }
+
+    public fn host(borrow this) -> StringView => this.hostName.view();
+    public fn port(borrow this) -> u16 => this.portNumber;
+    /// The Unix domain socket's path; empty for TCP.
+    public fn socket(borrow this) -> StringView => this.socketPath.view();
+    /// The ACL user name; empty for a password alone, or none.
+    public fn user(borrow this) -> StringView => this.userName.view();
+    /// Whether a password is set.
+    public fn hasCredentials(borrow this) -> bool => this.hasPassword;
+    public fn databaseNumber(borrow this) -> u32 => this.databaseIndex;
+    public fn connectionName(borrow this) -> StringView => this.name.view();
+    public fn connectMillisecond(borrow this) -> u64 => this.connectMillis;
+    public fn commandMillisecond(borrow this) -> u64 => this.commandMillis;
+    public fn protocolVersion(borrow this) -> RedisProtocol => this.resp;
+    /// Whether connections use TLS.
+    public fn isTls(borrow this) -> bool => this.tlsConfig.isSome();
+    fn passwordText(borrow this) -> StringView => this.secret.view();
+    fn tls(borrow this) -> borrow (TlsConfig?) => borrow this.tlsConfig;
+
+    /// The name TLS checks: `tlsName`'s, or the host.
+    fn serverName(borrow this) -> StringView {
+        if (this.tlsServerName.length > 0) {
+            return this.tlsServerName.view();
+        }
+        return this.hostName.view();
+    }
+}
+
+fn parsePort(text: StringView) -> Result<u16, RedisError> {
+    match (text.parseInt<u16>()) {
+        Some(p) => {
+            if (p == 0) {
+                return Err(RedisError.Config);
+            }
+            return Ok(p);
+        }
+        null => { return Err(RedisError.Config); }
+    }
+}
+
+fn parseDatabase(text: StringView) -> Result<u32, RedisError> {
+    if (text.length == 0) {
+        return Ok(0);
+    }
+    match (text.parseInt<u32>()) {
+        Some(n) => { return Ok(n); }
+        null => { return Err(RedisError.Config); }
+    }
+}
+
+/// Seconds with an optional fraction, as milliseconds.
+fn parseSeconds(text: StringView) -> Result<u64, RedisError> {
+    match (text.parseFloat<f64>()) {
+        Some(s) => {
+            if (s != s || s < 0.0 || s > 1.0e9) {
+                return Err(RedisError.Config);
+            }
+            return Ok(saturatingTruncate<u64>((s * 1000.0).round()));
+        }
+        null => { return Err(RedisError.Config); }
+    }
+}
+
+fn hexDigit(c: u8) -> u8? {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return null;
+}
+
+/// Appends `text` to `out` with `%XX` escapes decoded; the result must be UTF-8.
+fn percentDecode(text: StringView, out: borrow mut String) -> Result<void, RedisError> {
+    if (text.indexOfByte('%') == null) {
+        return allocated(out.append(text));
+    }
+    var bytes = Vector<u8>.create();
+    var i: usize = 0;
+    while (i < text.length) {
+        let c = text[i];
+        if (c == '%') {
+            if (i + 2 >= text.length) {
+                return Err(RedisError.Config);
+            }
+            let hi = hexDigit(text[i + 1]) ?? { return Err(RedisError.Config); };
+            let lo = hexDigit(text[i + 2]) ?? { return Err(RedisError.Config); };
+            allocated(bytes.push(hi * 16 + lo))?;
+            i += 3;
+        } else {
+            allocated(bytes.push(c))?;
+            i += 1;
+        }
+    }
+    match (StringView.fromUtf8(bytes.view())) {
+        Some(decoded) => { return allocated(out.append(decoded)); }
+        null => { return Err(RedisError.Config); }
+    }
+}

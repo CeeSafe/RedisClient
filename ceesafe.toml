@@ -1,0 +1,12 @@
+[package]
+name = "redis"
+version = "0.1.0"
+kind = "library"
+sources = ["src"]
+tests = ["tests"]
+ceesafec = ">=0.95.77"       # ceetls_tls's floor
+
+[dependencies]
+# TLS: ceetls, TLS written in CeeSafe (no OpenSSL), at the revision the laravel package and httpclient use, so that a
+# build that has them all has one ceetls (N0326).
+ceetls_tls = { git = "https://github.com/CeeSafe/ceetls.git", rev = "972652bc7c8bb7562f1bcc7f044b8a350507b120", dir = "tls" }

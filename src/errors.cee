@@ -1,0 +1,182 @@
+import ceetls_tls.TlsError;
+
+/// What went wrong in a Redis operation.
+public enum RedisError {
+    /// The socket failed, or the operation was cancelled.
+    Io(AsyncError),
+    /// TLS failed: the handshake, the server's certificate, or the session afterwards.
+    Tls(TlsError),
+    OutOfMemory,
+    /// The server answered with an error reply. `RedisConnection.lastError()` has its message; the kind is the
+    /// message's first word (`WRONGTYPE`, `NOSCRIPT`, …).
+    Server(ServerErrorKind),
+    /// The server refused the credentials (`WRONGPASS`), asked for some (`NOAUTH`), or the ACL user may not run
+    /// `HELLO`, `AUTH` or `SELECT` (`NOPERM`), while connecting. `lastError()` on the failed connection is not
+    /// available, so the kind says which.
+    Auth(ServerErrorKind),
+    /// A connect or command timeout ran out. A command that timed out leaves its reply unread, so the connection is
+    /// `Broken` afterwards.
+    Timeout,
+    /// The server sent something that is not RESP, or a reply this client did not expect at that point.
+    Protocol,
+    /// A typed helper got a reply of another type than the command gives, such as an array where a number belongs.
+    UnexpectedReply,
+    /// A value a typed helper returns as text is not UTF-8: read it with the `…Bytes` form or with `command`.
+    NotText,
+    /// The server closed the connection.
+    Closed,
+    /// An earlier operation on this connection was cancelled, timed out or failed partway, so the stream is out of
+    /// step and the connection must be dropped.
+    Broken,
+    /// A URL could not be read, a setting is out of range, or settings conflict (TLS over a Unix socket).
+    Config,
+    /// A reply is larger than the client accepts (512 MiB for one value, as Redis's own `proto-max-bulk-len`), or
+    /// nested deeper than 512 levels.
+    TooLarge,
+    /// `EXEC` answered null: a key under `WATCH` changed, so the transaction did not run.
+    TransactionAborted,
+}
+
+/// The kind of an error reply, from its first word.
+public enum ServerErrorKind {
+    /// `ERR`, the generic error: a wrong number of arguments, a syntax error, an unknown command, a value that is not
+    /// an integer, …
+    Generic,
+    /// `WRONGTYPE`: the key holds another type of value.
+    WrongType,
+    /// `NOSCRIPT`: `EVALSHA` names a script the server has not cached.
+    NoScript,
+    /// `NOAUTH`: the server needs authentication first.
+    NoAuth,
+    /// `WRONGPASS`: the user name or password is wrong.
+    WrongPass,
+    /// `NOPERM`: the ACL user may not run this command or touch this key.
+    NoPerm,
+    /// `BUSY`: a script or function is running too long; `BUSYKEY`: the target key exists.
+    Busy,
+    /// `LOADING`: the server is loading its dataset.
+    Loading,
+    /// `READONLY`: a write on a replica.
+    ReadOnly,
+    /// `EXECABORT`: a command of a transaction was refused while queuing, so none ran.
+    ExecAbort,
+    /// `MOVED` or `ASK`: a cluster redirection, which this client does not follow.
+    Redirect,
+    /// `TRYAGAIN`, `CLUSTERDOWN` or `MASTERDOWN`.
+    Unavailable,
+    /// `OOM`: the server reached its `maxmemory`.
+    OutOfMemory,
+    /// `MISCONF`: the server cannot persist, so it refuses writes.
+    Misconf,
+    /// `NOPROTO`: the server does not speak the protocol version `HELLO` asked for.
+    NoProto,
+    /// Any other first word.
+    Other,
+}
+
+/// Words for `RedisError`s.
+public struct RedisErrors {
+    /// A short English description of `error`. For `Server`, the server's own message is in `lastError()`.
+    public fn describe(error: RedisError) -> StringView {
+        match (error) {
+            RedisError.Io(_) => { return "socket error"; }
+            RedisError.Tls(_) => { return "TLS error"; }
+            RedisError.OutOfMemory => { return "out of memory"; }
+            RedisError.Server(kind) => { return RedisErrors.kindName(kind); }
+            RedisError.Auth(_) => { return "authentication failed"; }
+            RedisError.Timeout => { return "timed out"; }
+            RedisError.Protocol => { return "protocol error"; }
+            RedisError.UnexpectedReply => { return "unexpected reply type"; }
+            RedisError.NotText => { return "the value is not UTF-8 text"; }
+            RedisError.Closed => { return "the server closed the connection"; }
+            RedisError.Broken => { return "the connection is out of step after an earlier failure"; }
+            RedisError.Config => { return "invalid connection setting"; }
+            RedisError.TooLarge => { return "reply too large or too deeply nested"; }
+            RedisError.TransactionAborted => { return "the transaction was aborted: a watched key changed"; }
+        }
+    }
+
+    /// The error reply's first word for `kind`, such as `WRONGTYPE`.
+    public fn kindName(kind: ServerErrorKind) -> StringView {
+        match (kind) {
+            ServerErrorKind.Generic => { return "ERR"; }
+            ServerErrorKind.WrongType => { return "WRONGTYPE"; }
+            ServerErrorKind.NoScript => { return "NOSCRIPT"; }
+            ServerErrorKind.NoAuth => { return "NOAUTH"; }
+            ServerErrorKind.WrongPass => { return "WRONGPASS"; }
+            ServerErrorKind.NoPerm => { return "NOPERM"; }
+            ServerErrorKind.Busy => { return "BUSY"; }
+            ServerErrorKind.Loading => { return "LOADING"; }
+            ServerErrorKind.ReadOnly => { return "READONLY"; }
+            ServerErrorKind.ExecAbort => { return "EXECABORT"; }
+            ServerErrorKind.Redirect => { return "MOVED"; }
+            ServerErrorKind.Unavailable => { return "TRYAGAIN"; }
+            ServerErrorKind.OutOfMemory => { return "OOM"; }
+            ServerErrorKind.Misconf => { return "MISCONF"; }
+            ServerErrorKind.NoProto => { return "NOPROTO"; }
+            ServerErrorKind.Other => { return "server error"; }
+        }
+    }
+
+    /// The kind of the error reply whose message is `message`, from its first word.
+    public fn kindOf(message: Slice<u8>) -> ServerErrorKind {
+        var end: usize = 0;
+        while (end < message.length && message[end] != ' ') {
+            end += 1;
+        }
+        let word = message[0..end];
+        if (word == "ERR".bytes()) {
+            return ServerErrorKind.Generic;
+        }
+        if (word == "WRONGTYPE".bytes()) {
+            return ServerErrorKind.WrongType;
+        }
+        if (word == "NOSCRIPT".bytes()) {
+            return ServerErrorKind.NoScript;
+        }
+        if (word == "NOAUTH".bytes()) {
+            return ServerErrorKind.NoAuth;
+        }
+        if (word == "WRONGPASS".bytes()) {
+            return ServerErrorKind.WrongPass;
+        }
+        if (word == "NOPERM".bytes()) {
+            return ServerErrorKind.NoPerm;
+        }
+        if (word == "BUSY".bytes() || word == "BUSYKEY".bytes()) {
+            return ServerErrorKind.Busy;
+        }
+        if (word == "LOADING".bytes()) {
+            return ServerErrorKind.Loading;
+        }
+        if (word == "READONLY".bytes()) {
+            return ServerErrorKind.ReadOnly;
+        }
+        if (word == "EXECABORT".bytes()) {
+            return ServerErrorKind.ExecAbort;
+        }
+        if (word == "MOVED".bytes() || word == "ASK".bytes()) {
+            return ServerErrorKind.Redirect;
+        }
+        if (word == "TRYAGAIN".bytes() || word == "CLUSTERDOWN".bytes() || word == "MASTERDOWN".bytes()) {
+            return ServerErrorKind.Unavailable;
+        }
+        if (word == "OOM".bytes()) {
+            return ServerErrorKind.OutOfMemory;
+        }
+        if (word == "MISCONF".bytes()) {
+            return ServerErrorKind.Misconf;
+        }
+        if (word == "NOPROTO".bytes()) {
+            return ServerErrorKind.NoProto;
+        }
+        return ServerErrorKind.Other;
+    }
+}
+
+fn allocated(outcome: Result<void, AllocError>) -> Result<void, RedisError> {
+    match (outcome) {
+        Ok() => { return Ok(); }
+        Err(_) => { return Err(RedisError.OutOfMemory); }
+    }
+}

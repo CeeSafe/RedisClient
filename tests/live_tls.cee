@@ -1,0 +1,146 @@
+// Live tests: TLS. The test makes a CA and a server certificate for localhost and 127.0.0.1 with /usr/bin/openssl in
+// the server's directory, and starts redis-server with a TLS port only.
+
+import ceetls_tls.TlsConfig;
+
+const OPENSSL: StringView = "/usr/bin/openssl";
+
+fn openssl(args: Slice<StringView>) -> bool {
+    var list = Vector<StringView>.create();
+    for (a in args) {
+        list.push(a)!;
+    }
+    match (Process.run(OPENSSL, list)) {
+        Ok(status) => { return status == 0; }
+        Err(_) => { return false; }
+    }
+}
+
+/// A CA and a server certificate signed by it in `dir`: ca.crt, server.crt, server.key.
+fn makeCertificates(dir: StringView) -> bool {
+    var ca = String.from(dir)!;
+    ca.append("/ca")!;
+    var server = String.from(dir)!;
+    server.append("/server")!;
+    var caKey = String.from(ca.view())!;
+    caKey.append(".key")!;
+    var caCrt = String.from(ca.view())!;
+    caCrt.append(".crt")!;
+    var key = String.from(server.view())!;
+    key.append(".key")!;
+    var csr = String.from(server.view())!;
+    csr.append(".csr")!;
+    var crt = String.from(server.view())!;
+    crt.append(".crt")!;
+    var serial = String.from(ca.view())!;
+    serial.append(".srl")!;
+    return openssl(
+        [
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout",
+            caKey.view(), "-out", caCrt.view(), "-days", "2", "-subj", "/CN=RedisClient test CA",
+        ][..],
+    ) && openssl(
+        [
+            "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key.view(),
+            "-out", csr.view(), "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ][..],
+    ) && openssl(
+        [
+            "x509", "-req", "-in", csr.view(), "-CA", caCrt.view(), "-CAkey", caKey.view(), "-CAserial",
+            serial.view(), "-CAcreateserial", "-copy_extensions", "copyall", "-out", crt.view(), "-days", "2",
+        ][..],
+    );
+}
+
+async fn tlsScenario(
+    port: u16,
+    trusted: borrow TlsConfig,
+    expect: borrow mut Expect,
+) -> Result<void, RedisError> {
+    // By name and by address, verified against the test CA.
+    var hosts = ["localhost", "127.0.0.1"];
+    for (i in 0..2) {
+        var url = String.create();
+        url.format("rediss://{}:{}", hosts[i], port)!;
+        var config = RedisConfig.parse(url.view())?;
+        config.useTls(trusted.clone());
+        var c = await RedisConnection.connect(config)?;
+        expect.that(c.isTls(), "encrypted");
+        expect.that(c.protocol() == 3, "RESP3 over TLS");
+        // A value larger than a TLS record, both ways.
+        var large = String.create();
+        for (k in 0..20000) {
+            large.append("0123456789abcdef")!;
+        }
+        await c.set("large", large.view())?;
+        expect.that(isText(await c.get("large")?, large.view()), "large value over TLS");
+        var batch = RedisPipeline.create();
+        for (k in 0..200) {
+            batch.addParts(["INCR", "count"][..])?;
+        }
+        let replies = await c.pipeline(batch)?;
+        expect.that(replies.length == 200 && replies[199].integer() == Some(truncate<i64>(200 * (i + 1))), "pipeline");
+        await c.close()?;
+    }
+    // The public roots do not know the test CA.
+    var url = String.create();
+    url.format("rediss://localhost:{}", port)!;
+    let publicRoots = RedisConfig.parse(url.view())?;
+    expect.fails(await RedisConnection.connect(publicRoots), "Tls", "unknown CA refused");
+    // `#insecure` skips verification.
+    url.append("#insecure")!;
+    var insecure = await RedisConnection.connect(RedisConfig.parse(url.view())?)?;
+    await insecure.ping()?;
+    // The wrong name is refused.
+    var renamed = RedisConfig.parse(url.view())?;
+    renamed.useTls(trusted.clone());
+    renamed.tlsName("redis.example.com")?;
+    expect.fails(await RedisConnection.connect(renamed), "Tls", "wrong name refused");
+    // Plain text to a TLS port fails rather than hangs.
+    var plain = RedisConfig.create("127.0.0.1", port)?;
+    plain.connectTimeout(2000);
+    let refused = await RedisConnection.connect(plain);
+    expect.that(refused is Err(_), "plain text to a TLS port fails");
+    // RESP2 and the pool over TLS.
+    var pooled = RedisConfig.parse(url.view())?;
+    pooled.useTls(trusted.clone());
+    pooled.protocol(RedisProtocol.Resp2);
+    let pool = RedisPool.create(pooled, 2)?;
+    var lease = await pool.acquire()?;
+    expect.that(lease.connection().isTls() && lease.connection().protocol() == 2, "RESP2 over TLS");
+    expect.that(isText(await lease.connection().get("count")?, "400"), "pooled read");
+    return Ok();
+}
+
+@test
+fn connectsOverTls() -> Result<void, TestFailure> {
+    if (!installed()) {
+        return Ok();
+    }
+    match (File.open(OPENSSL)) {
+        Ok(_) => {}
+        Err(_) => { return Ok(); }
+    }
+    let dir = Directory.temporary()!;
+    Check.isTrue(makeCertificates(dir.view()), "made the certificates")?;
+    var crt = String.from(dir.view())!;
+    crt.append("/server.crt")!;
+    var key = String.from(dir.view())!;
+    key.append("/server.key")!;
+    var ca = String.from(dir.view())!;
+    ca.append("/ca.crt")!;
+    let caPem = readFile(ca.view());
+    let server = RedisServer.launch(
+        dir,
+        [
+            "--tls-cert-file", crt.view(), "--tls-key-file", key.view(), "--tls-ca-cert-file", ca.view(),
+            "--tls-auth-clients", "no",
+        ][..],
+        true,
+    );
+    var trusted = TlsConfig.clientWithoutRoots()!;
+    trusted.trustPem(caPem.view())!;
+    var expect = Expect.create();
+    let outcome = Async.run(tlsScenario(server.port, trusted, mut expect));
+    return expect.result(outcome);
+}

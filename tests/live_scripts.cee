@@ -1,0 +1,314 @@
+// Live tests: Lua scripts as Laravel's cache and queue run them, pipelines, transactions, SCAN, blocking pops,
+// client-side caching pushes and large replies.
+
+// ── Scripts ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// Laravel's lock release: deletes the key only while it holds the owner's token.
+const RELEASE_LOCK: StringView = """
+    if redis.call("get",KEYS[1]) == ARGV[1] then
+        return redis.call("del",KEYS[1])
+    else
+        return 0
+    end
+    """;
+
+/// Laravel's queue: moves the delayed jobs that are due to the ready list, and gives them.
+const MIGRATE_EXPIRED: StringView = """
+    local val = redis.call('zrangebyscore', KEYS[1], '-inf', ARGV[1], 'limit', 0, ARGV[2])
+    if(next(val) ~= nil) then
+        redis.call('zremrangebyrank', KEYS[1], 0, #val - 1)
+        for i = 1, #val, 100 do
+            redis.call('rpush', KEYS[2], unpack(val, i, math.min(i+99, #val)))
+        end
+    end
+    return val
+    """;
+
+async fn scriptsScenario(config: borrow RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    await c.flushDb()?;
+    let _ = await c.run(["SCRIPT", "FLUSH"][..])?;
+    let table = await c.eval("return {KEYS[1], ARGV[1], 3}", ["k"][..], ["v"][..])?;
+    let items = table.items() ?? [][..];
+    expect.that(items.length == 3 && valueIs(items[0], "k") && valueIs(items[1], "v"), "eval table");
+    expect.that(items.length == 3 && items[2].integer() == Some(3), "eval integer");
+    let nothing = await c.eval("return false", [][..], [][..])?;
+    expect.that(nothing.isNull(), "Lua false is null");
+    expect.fails(await c.eval("return redis.call('nosuch')", [][..], [][..]), "Server:ERR", "script error");
+    expect.that(c.lastError().length > 0, "script error message");
+    // Laravel's lock.
+    let release = RedisScript.create(RELEASE_LOCK)?;
+    expect.fails(await c.evalSha(release.hash(), ["lock"][..], ["token"][..]), "Server:NOSCRIPT", "not cached yet");
+    expect.that(await c.setWith("lock", "token", SetOptions.create().ifAbsent().expireMillis(10000))?, "lock taken");
+    let wrong = await c.runScript(release, ["lock"][..], ["other"][..])?;
+    expect.that(wrong.integer() == Some(0), "wrong owner keeps the lock");
+    let right = await c.runScript(release, ["lock"][..], ["token"][..])?;
+    expect.that(right.integer() == Some(1), "owner releases");
+    let loaded = await c.scriptLoad(RELEASE_LOCK)?;
+    expect.that(loaded.view() == release.hash(), "SCRIPT LOAD gives the same SHA-1");
+    let cached = await c.evalSha(release.hash(), ["lock"][..], ["token"][..])?;
+    expect.that(cached.integer() == Some(0), "evalsha once cached");
+    // Laravel's queue: migrate the due delayed jobs.
+    await c.zaddMany("queues:default:delayed", [100.0, 200.0, 300.0][..], ["j1", "j2", "j3"][..])?;
+    let migrate = RedisScript.create(MIGRATE_EXPIRED)?;
+    let moved = await c.runScript(migrate, ["queues:default:delayed", "queues:default"][..], ["250", "10"][..])?;
+    expect.that((moved.items() ?? [][..]).length == 2, "two jobs due");
+    var ready = await c.lrange("queues:default", 0, -1)?;
+    expect.that(ready.length == 2 && ready[0].view() == "j1" && ready[1].view() == "j2", "jobs moved in order");
+    expect.that(await c.zcard("queues:default:delayed")? == 1, "one still delayed");
+    // A large reply built by a script: 100 000 list items.
+    let _ = await c.eval("for i = 1, 100000 do redis.call('rpush', KEYS[1], i) end", ["big"][..], [][..])?;
+    ready = await c.lrange("big", 0, -1)?;
+    expect.that(ready.length == 100000 && ready[99999].view() == "100000", "100 000 items");
+    return Ok();
+}
+
+@test
+fn runsScripts() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    for (resp in 2..4) {
+        var config = server.config(if (resp == 2) "?protocol=2" else "?protocol=3");
+        var expect = Expect.create();
+        let outcome = Async.run(scriptsScenario(config, mut expect));
+        expect.result(outcome)?;
+    }
+    return Ok();
+}
+
+// ── Pipelines and transactions ──────────────────────────────────────────────────────────────────────────────────
+
+async fn batchScenario(config: borrow RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    await c.flushDb()?;
+    // 1000 writes and 1000 reads in one round trip each.
+    var writes = RedisPipeline.create();
+    for (i in 0..1000) {
+        var cmd = RedisCommand.create("SET")?;
+        var key = String.create();
+        key.format("k{}", i)!;
+        cmd.arg(key.view())?;
+        cmd.uint(truncate<u64>(i))?;
+        writes.add(cmd)?;
+    }
+    let written = await c.pipeline(writes)?;
+    var allOk = written.length == 1000;
+    for (r in written.view()) {
+        allOk = allOk && r.isStatus("OK");
+    }
+    expect.that(allOk, "1000 SETs");
+    var reads = RedisPipeline.create();
+    for (i in 0..1000) {
+        var cmd = RedisCommand.create("GET")?;
+        var key = String.create();
+        key.format("k{}", i)!;
+        cmd.arg(key.view())?;
+        reads.add(cmd)?;
+    }
+    let read = await c.pipeline(reads)?;
+    var allRead = read.length == 1000;
+    for (i in 0..read.length) {
+        allRead = allRead && read[i].integer() == Some(truncate<i64>(i));
+    }
+    expect.that(allRead, "1000 GETs");
+    expect.that(c.isReusable(), "a plain pipeline keeps the connection reusable");
+    // An error reply in a pipeline stays a value.
+    var mixed = RedisPipeline.create();
+    mixed.addParts(["INCR", "n"][..])?;
+    mixed.addParts(["LPUSH", "k1", "x"][..])?;
+    mixed.addParts(["INCR", "n"][..])?;
+    let replies = await c.pipeline(mixed)?;
+    expect.that(replies.length == 3 && replies[1].isError() && replies[2].integer() == Some(2), "error in a pipeline");
+    // A transaction.
+    var tx = RedisPipeline.create();
+    tx.addParts(["INCR", "t"][..])?;
+    tx.addParts(["INCR", "t"][..])?;
+    tx.addParts(["LPUSH", "k1", "x"][..])?;
+    tx.addParts(["GET", "t"][..])?;
+    let results = await c.transaction(tx)?;
+    expect.that(results.length == 4, "four results");
+    expect.that(results.length == 4 && results[1].integer() == Some(2) && results[2].isError(), "transaction results");
+    expect.that(!c.inTransaction() && c.isReusable(), "no transaction left open");
+    // A command refused while queuing aborts the whole transaction.
+    var bad = RedisPipeline.create();
+    bad.addParts(["INCR", "t"][..])?;
+    bad.addParts(["SET", "only-a-key"][..])?;
+    expect.fails(await c.transaction(bad), "Server:EXECABORT", "refused while queuing");
+    expect.that(c.lastError().startsWith("ERR wrong number"), "the refused command's error");
+    expect.that(isText(await c.get("t")?, "2"), "nothing ran");
+    // WATCH: another client's write aborts the transaction.
+    var other = await RedisConnection.connect(config)?;
+    await c.watch(["balance"][..])?;
+    expect.that(!c.isReusable(), "watching");
+    await other.set("balance", "100")?;
+    var guarded = RedisPipeline.create();
+    guarded.addParts(["SET", "balance", "0"][..])?;
+    expect.fails(await c.transaction(guarded), "TransactionAborted", "watched key changed");
+    expect.that(isText(await c.get("balance")?, "100"), "the other write stands");
+    expect.that(c.isReusable(), "EXEC ends the watch");
+    await c.watch(["balance"][..])?;
+    let fine = await c.transaction(guarded)?;
+    expect.that(fine.length == 1 && fine[0].isStatus("OK"), "unchanged watch runs");
+    // MULTI by hand.
+    let _ = await c.run(["MULTI"][..])?;
+    expect.that(c.inTransaction() && !c.isReusable(), "MULTI open");
+    let queued = await c.run(["INCR", "t"][..])?;
+    expect.that(queued.isStatus("QUEUED"), "queued");
+    let exec = await c.run(["EXEC"][..])?;
+    expect.that((exec.items() ?? [][..]).length == 1 && !c.inTransaction() && c.isReusable(), "EXEC by hand");
+    // A pipeline that changes the session.
+    var selecting = RedisPipeline.create();
+    selecting.addParts(["SELECT", "1"][..])?;
+    selecting.addParts(["SELECT", "0"][..])?;
+    let _ = await c.pipeline(selecting)?;
+    expect.that(!c.isReusable(), "SELECT in a pipeline");
+    return Ok();
+}
+
+@test
+fn pipelinesAndTransactions() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    for (resp in 2..4) {
+        var config = server.config(if (resp == 2) "?protocol=2" else "?protocol=3");
+        var expect = Expect.create();
+        let outcome = Async.run(batchScenario(config, mut expect));
+        expect.result(outcome)?;
+    }
+    return Ok();
+}
+
+// ── SCAN ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+async fn scanScenario(config: borrow RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    await c.flushDb()?;
+    var setup = RedisPipeline.create();
+    for (i in 0..250) {
+        var key = String.create();
+        key.format("cache:{}", i)!;
+        setup.addParts(["SET", key.view(), "x"][..])?;
+    }
+    for (i in 0..20) {
+        var key = String.create();
+        key.format("other:{}", i)!;
+        setup.addParts(["SET", key.view(), "x"][..])?;
+    }
+    let _ = await c.pipeline(setup)?;
+    var scan = RedisScan.matching("cache:*")?;
+    scan.count(40);
+    var keys = Vector<String>.create();
+    var wrong = false;
+    loop {
+        let key = await scan.next(mut c)? ?? { break; };
+        wrong = wrong || !key.view().startsWith("cache:");
+        keys.push(key)!;
+    }
+    expect.that(!wrong, "only matching keys");
+    var views = Vector<StringView>.create();
+    for (k in keys.view()) {
+        views.push(k.view())!;
+    }
+    // SCAN may give a key twice; a set counts each once.
+    let _ = await c.sadd("seen", views.view())?;
+    expect.that(await c.scard("seen")? == 250, "every key once");
+    var all = RedisScan.create();
+    var count: u64 = 0;
+    loop {
+        let key = await all.next(mut c)? ?? { break; };
+        if (key.view() != "seen") {
+            count += 1;
+        }
+    }
+    expect.that(count >= 270, "the whole keyspace");
+    return Ok();
+}
+
+@test
+fn scansKeys() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(scanScenario(server.config(""), mut expect));
+    return expect.result(outcome);
+}
+
+// ── Blocking pops ───────────────────────────────────────────────────────────────────────────────────────────────
+
+async fn popper(config: borrow RedisConfig, got: borrow mut (RedisPair?)) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    got = await c.blpop(["jobs:low", "jobs:high"][..], 5.0)?;
+    return Ok();
+}
+
+async fn pusher(config: borrow RedisConfig) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    let _ = await Timer.sleep(100);
+    let _ = await c.rpush("jobs:high", ["job-1"][..])?;
+    return Ok();
+}
+
+async fn blockingScenario(config: borrow RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var got: RedisPair? = null;
+    await Async.scope(RedisError.OutOfMemory, (s) => {
+        s.spawn(async () => await popper(config, mut got));
+        s.spawn(async () => await pusher(config));
+    })?;
+    match (got) {
+        Some(pair) => { expect.that(pair.key.view() == "jobs:high" && pair.value.view() == "job-1", "popped"); }
+        null => { expect.that(false, "nothing popped"); }
+    }
+    // Nothing to pop: null after the timeout, which outlasts the command timeout.
+    var c = await RedisConnection.connect(config)?;
+    c.setCommandTimeout(200);
+    let start = Clock.unixMillis();
+    let none = await c.brpop(["empty"][..], 0.5)?;
+    let took = Clock.unixMillis() - start;
+    expect.that(none.isNull(), "timed out empty");
+    expect.that(took >= 450 && took < 3000, "waited the pop's timeout");
+    expect.that(c.isReusable(), "usable after");
+    return Ok();
+}
+
+@test
+fn blockingPops() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(blockingScenario(server.config(""), mut expect));
+    return expect.result(outcome);
+}
+
+// ── Client-side caching: invalidation pushes ────────────────────────────────────────────────────────────────────
+
+async fn trackingScenario(config: borrow RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var reader = await RedisConnection.connect(config)?;
+    var writer = await RedisConnection.connect(config)?;
+    await writer.set("cached", "1")?;
+    let _ = await reader.run(["CLIENT", "TRACKING", "ON"][..])?;
+    expect.that(!reader.isReusable(), "tracking changes the session");
+    let _ = await reader.get("cached")?;
+    await writer.set("cached", "2")?;
+    let _ = await Timer.sleep(50);
+    await reader.ping()?;
+    let push = reader.takePush();
+    match (push) {
+        Some(p) => {
+            let items = p.items() ?? [][..];
+            expect.that(p is RedisValue.Push(_) && items.length == 2 && valueIs(items[0], "invalidate"), "invalidate");
+            var keyed = false;
+            if (items.length == 2) {
+                let keys = items[1].items() ?? [][..];
+                keyed = keys.length == 1 && valueIs(keys[0], "cached");
+            }
+            expect.that(keyed, "the key");
+        }
+        null => { expect.that(false, "no push"); }
+    }
+    expect.that(reader.takePush().isNull(), "one push");
+    return Ok();
+}
+
+@test
+fn queuesPushes() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(trackingScenario(server.config("?protocol=3"), mut expect));
+    return expect.result(outcome);
+}

@@ -1,0 +1,179 @@
+// A connection pool, as PostgresClient's: its slots travel through one channel. A slot is either an idle connection
+// or a permit to open one, and `max` slots exist in all, so the channel never fills and at most `max` connections
+// are open.
+//
+// A slot is taken from the channel, or, while some were never handed out, made fresh; when neither is possible the
+// task parks on the channel until a lease ends. A lease's drop puts its slot back without waiting, keeping the
+// connection only if it can be reused.
+
+/// The default most connections a pool opens.
+const DEFAULT_POOL_SIZE: usize = 10;
+/// The default time a connection may sit idle before the pool checks it with `PING`, in milliseconds.
+const DEFAULT_IDLE_MILLIS: i64 = 60 * 1000;
+/// The default time a connection is reused for, in milliseconds (0: for ever).
+const DEFAULT_LIFETIME_MILLIS: i64 = 0;
+
+/// An idle connection with its times, or a permit to open one (no connection).
+struct PoolSlot {
+    /// At most one connection: a vector so that a lease's drop can take it out with `pop`.
+    connection: Vector<RedisConnection>;
+    opened: i64;
+    used: i64;
+}
+
+fn emptySlot() -> PoolSlot => PoolSlot { connection: Vector<RedisConnection>.create(), opened: 0, used: 0 };
+
+/// A pool of connections to one server, shared by every task of a program, on any worker: what a web server uses.
+/// Connections open lazily, when first needed.
+///
+/// ```ceesafe
+/// let pool = RedisPool.create(config, 16)?;
+/// var lease = await pool.acquire()?;
+/// let name = await lease.connection().get("user:1:name")?;
+/// ```                                   // the lease's drop returns the connection
+///
+/// A connection goes back into the pool when its lease ends, unless it cannot be reused safely
+/// (`RedisConnection.isReusable`): an operation on it failed partway, timed out or was cancelled; a `MULTI` is open
+/// or keys are under `WATCH`; it selected another database, or ran a command that changes the session (`CLIENT`,
+/// `SUBSCRIBE`, …); or it is older than the pool's lifetime. Such a connection is dropped and its slot reopened on
+/// demand, so the pool recovers from a restarted server by itself. A connection that sat idle longer than the idle
+/// limit is checked with `PING` when next taken, and replaced if that fails.
+public struct RedisPool {
+    private settings: RedisConfig;
+    private slots: Channel<PoolSlot>;
+    /// Slots never handed out yet.
+    private unissued: AtomicUSize;
+    private max: usize;
+    private idleMillis: i64;
+    private lifetimeMillis: i64;
+
+    /// A pool opening at most `max` connections (at least 1) with `config`.
+    public fn create(config: RedisConfig, max: usize) -> Result<RedisPool, RedisError> {
+        let size = if (max == 0) 1 else max;
+        let slots = match (Channel<PoolSlot>.create(size)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RedisError.OutOfMemory); }
+        };
+        return Ok(RedisPool {
+            settings: config,
+            slots: slots,
+            unissued: AtomicUSize.create(size),
+            max: size,
+            idleMillis: DEFAULT_IDLE_MILLIS,
+            lifetimeMillis: DEFAULT_LIFETIME_MILLIS,
+        });
+    }
+
+    /// A pool of the default size, 10.
+    public fn withDefaults(config: RedisConfig) -> Result<RedisPool, RedisError> =>
+        RedisPool.create(config, DEFAULT_POOL_SIZE);
+
+    /// Checks connections idle longer than `millis` with `PING` when they are next taken (0: never; a minute by
+    /// default).
+    public fn idleLimit(borrow mut this, millis: i64) {
+        this.idleMillis = millis;
+    }
+
+    /// Closes connections once they are `millis` old, when their lease ends (0, the default: never).
+    public fn lifetime(borrow mut this, millis: i64) {
+        this.lifetimeMillis = millis;
+    }
+
+    /// The most connections the pool opens.
+    public fn size(borrow this) -> usize => this.max;
+
+    /// The configuration connections are opened with.
+    public fn config(borrow this) -> borrow RedisConfig => borrow this.settings;
+
+    /// Waits for a connection, opening one when the pool has room. A failed connect gives its error and frees the
+    /// slot. Cancelling the wait takes nothing.
+    public async fn acquire(borrow this) -> Result<RedisLease, RedisError> {
+        var slot = match (this.slots.tryRecv()) {
+            Some(s) => s,
+            null => match (this.issue()) {
+                Some(s) => s,
+                null => match (await this.slots.recvAsync()) {
+                    Ok(Some(s)) => s,
+                    Ok(null) => { return Err(RedisError.Closed); }
+                    Err(e) => { return Err(RedisError.Io(e)); }
+                },
+            },
+        };
+        let now = Clock.unixMillis();
+        // The lease owns the slot from here, so a failed or cancelled connect gives it back through the drop.
+        var lease = RedisLease { slot: slot, home: this.slots.clone(), lifetimeMillis: this.lifetimeMillis };
+        if (lease.slot.connection.length > 0 && this.idleMillis > 0 && now - lease.slot.used > this.idleMillis) {
+            // The server may have closed it meanwhile (its `timeout`, a restart, a middlebox).
+            match (await lease.slot.connection[0].ping()) {
+                Ok() => {}
+                Err(_) => { lease.slot.connection.clear(); }
+            }
+        }
+        if (lease.slot.connection.length == 0) {
+            let connection = await RedisConnection.connect(borrow this.settings)?;
+            allocated(lease.slot.connection.push(connection))?;
+            lease.slot.opened = now;
+        }
+        return Ok(lease);
+    }
+
+    /// Runs `cmd` on a pooled connection and gives its reply, as `RedisConnection.command`.
+    public async fn command(borrow this, cmd: borrow RedisCommand) -> Result<RedisValue, RedisError> {
+        var lease = await this.acquire()?;
+        return await lease.connection().command(cmd);
+    }
+
+    /// A slot never handed out, while any remain.
+    fn issue(borrow this) -> PoolSlot? {
+        loop {
+            let left = this.unissued.load();
+            if (left == 0) {
+                return null;
+            }
+            match (this.unissued.compareExchange(left, left - 1)) {
+                Ok(_) => { return emptySlot(); }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+/// A connection taken from a `RedisPool`. Its drop returns the connection to the pool, or drops it when it cannot
+/// be reused (see `RedisPool`).
+public struct RedisLease {
+    private slot: PoolSlot;
+    private home: Channel<PoolSlot>;
+    private lifetimeMillis: i64;
+
+    drop {
+        let now = Clock.unixMillis();
+        var back = emptySlot();
+        match (this.slot.connection.pop()) {
+            Some(c) => {
+                let old = this.lifetimeMillis > 0 && now - this.slot.opened > this.lifetimeMillis;
+                if (c.isReusable() && !old) {
+                    match (back.connection.push(c)) {
+                        Ok() => {}
+                        Err(_) => {} // out of memory: the connection is dropped and its slot reopened on demand
+                    }
+                    back.opened = this.slot.opened;
+                    back.used = now;
+                }
+            }
+            null => {}
+        }
+        match (this.home.trySend(back)) {
+            Ok() => {}
+            Err(_) => {}
+        }
+    }
+
+    /// The leased connection.
+    public fn connection(borrow mut this) -> borrow mut RedisConnection => borrow mut this.slot.connection[0];
+
+    /// Drops the connection instead of returning it to the pool, as after an error that leaves its session state in
+    /// doubt. Its slot is reopened on demand.
+    public fn discard(borrow mut this) {
+        this.slot.connection.clear();
+    }
+}

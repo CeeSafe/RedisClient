@@ -1,0 +1,1017 @@
+// Typed helpers for the commands a cache, a session store and a job queue use. Each builds a `RedisCommand`, runs it
+// with `command`, and reads the reply's type: a reply of another type is `UnexpectedReply`, and a value returned as
+// text that is not UTF-8 is `NotText` (the `…Bytes` forms, or `command`, read any bytes).
+
+/// When `SET` writes.
+public enum SetCondition {
+    /// Always.
+    Always,
+    /// `NX`: only when the key does not exist.
+    IfAbsent,
+    /// `XX`: only when the key exists.
+    IfPresent,
+}
+
+/// The lifetime `SET` gives the key.
+public enum SetExpiry {
+    /// None: the key lives until deleted (an earlier lifetime is removed).
+    Never,
+    /// `EX`: seconds from now.
+    Seconds(u64),
+    /// `PX`: milliseconds from now.
+    Millis(u64),
+    /// `EXAT`: until this Unix time, in seconds.
+    AtSeconds(u64),
+    /// `PXAT`: until this Unix time, in milliseconds.
+    AtMillis(u64),
+    /// `KEEPTTL`: the key keeps the lifetime it had.
+    KeepTtl,
+}
+
+/// `SET`'s options: `SetOptions.create().ifAbsent().expireMillis(30000)`.
+public struct SetOptions {
+    public condition: SetCondition;
+    public expiry: SetExpiry;
+
+    /// Always write, with no lifetime.
+    public fn create() -> SetOptions => SetOptions { condition: SetCondition.Always, expiry: SetExpiry.Never };
+
+    /// `NX`.
+    public fn ifAbsent(this) -> SetOptions => SetOptions { condition: SetCondition.IfAbsent, expiry: this.expiry };
+
+    /// `XX`.
+    public fn ifPresent(this) -> SetOptions => SetOptions { condition: SetCondition.IfPresent, expiry: this.expiry };
+
+    /// `EX seconds`.
+    public fn expireSeconds(this, seconds: u64) -> SetOptions =>
+        SetOptions { condition: this.condition, expiry: SetExpiry.Seconds(seconds) };
+
+    /// `PX millis`.
+    public fn expireMillis(this, millis: u64) -> SetOptions =>
+        SetOptions { condition: this.condition, expiry: SetExpiry.Millis(millis) };
+
+    /// `KEEPTTL`.
+    public fn keepTtl(this) -> SetOptions => SetOptions { condition: this.condition, expiry: SetExpiry.KeepTtl };
+
+    fn addTo(borrow this, cmd: borrow mut RedisCommand) -> Result<void, RedisError> {
+        match (this.condition) {
+            SetCondition.Always => {}
+            SetCondition.IfAbsent => { cmd.arg("NX")?; }
+            SetCondition.IfPresent => { cmd.arg("XX")?; }
+        }
+        match (this.expiry) {
+            SetExpiry.Never => {}
+            SetExpiry.Seconds(n) => {
+                cmd.arg("EX")?;
+                cmd.uint(n)?;
+            }
+            SetExpiry.Millis(n) => {
+                cmd.arg("PX")?;
+                cmd.uint(n)?;
+            }
+            SetExpiry.AtSeconds(n) => {
+                cmd.arg("EXAT")?;
+                cmd.uint(n)?;
+            }
+            SetExpiry.AtMillis(n) => {
+                cmd.arg("PXAT")?;
+                cmd.uint(n)?;
+            }
+            SetExpiry.KeepTtl => { cmd.arg("KEEPTTL")?; }
+        }
+        return Ok();
+    }
+}
+
+/// Two texts that belong together: a hash's field and value (`hgetAll`), or the list and the element a blocking
+/// pop took (`blpop`).
+public struct RedisPair {
+    public key: String;
+    public value: String;
+}
+
+/// A Lua script with its SHA-1, for `RedisConnection.runScript`: `EVALSHA` sends the hash, and the source only when
+/// the server answers `NOSCRIPT` (it has not seen the script, or `SCRIPT FLUSH` dropped it). Make one per script and
+/// keep it.
+public struct RedisScript {
+    private source: String;
+    private sha: [u8; 40];
+
+    /// A script of `source`; its SHA-1 is computed here.
+    public fn create(source: StringView) -> Result<RedisScript, RedisError> {
+        var text = String.create();
+        allocated(text.append(source))?;
+        return Ok(RedisScript { sha: sha1Hex(source.bytes()), source: text });
+    }
+
+    /// The source.
+    public fn text(borrow this) -> StringView => this.source.view();
+
+    /// The SHA-1 of the source in hexadecimal, as `SCRIPT LOAD` gives it.
+    public fn hash(borrow this) -> StringView => StringView.fromUtf8(this.sha[..])!;
+}
+
+/// The keys of a database, a page at a time (`SCAN`): walks the whole keyspace without blocking the server, as
+/// `KEYS` would. A key that exists for the whole walk is given at least once; one added or removed meanwhile may be
+/// given or not, and a key may be given twice.
+///
+/// ```ceesafe
+/// var scan = RedisScan.matching("cache:*")?;
+/// loop {
+///     let key = await scan.next(mut connection)? ?? { break; };
+///     …
+/// }
+/// ```
+public struct RedisScan {
+    private cursor: u64;
+    private started: bool;
+    private pattern: String;
+    private hint: u64;
+    private page: Vector<RedisValue>;
+
+    /// Every key.
+    public fn create() -> RedisScan => RedisScan {
+        cursor: 0,
+        started: false,
+        pattern: String.create(),
+        hint: 0,
+        page: Vector<RedisValue>.create(),
+    };
+
+    /// The keys that match the glob-style `pattern` (`MATCH`).
+    public fn matching(pattern: StringView) -> Result<RedisScan, RedisError> {
+        var scan = RedisScan.create();
+        allocated(scan.pattern.append(pattern))?;
+        return Ok(scan);
+    }
+
+    /// Asks the server for about `n` keys a page (`COUNT`; 10 by default).
+    public fn count(borrow mut this, n: u64) {
+        this.hint = n;
+    }
+
+    /// The next key, or `null` when the walk is done.
+    public async fn next(borrow mut this, connection: borrow mut RedisConnection) -> Result<String?, RedisError> {
+        loop {
+            if (this.page.length > 0) {
+                let value = this.page.remove(0);
+                return Ok(Some(textOf(value)?));
+            }
+            if (this.started && this.cursor == 0) {
+                return Ok(null);
+            }
+            var cmd = RedisCommand.create("SCAN")?;
+            cmd.uint(this.cursor)?;
+            if (this.pattern.length > 0) {
+                cmd.arg("MATCH")?;
+                cmd.arg(this.pattern.view())?;
+            }
+            if (this.hint > 0) {
+                cmd.arg("COUNT")?;
+                cmd.uint(this.hint)?;
+            }
+            let reply = await connection.command(cmd)?;
+            var parts = reply.intoItems() ?? { return Err(RedisError.UnexpectedReply); };
+            if (parts.length != 2) {
+                return Err(RedisError.UnexpectedReply);
+            }
+            let keys = parts.pop()!;
+            let next = parts.pop()!;
+            let cursorText = next.bytes() ?? { return Err(RedisError.UnexpectedReply); };
+            this.cursor = cursorText.parseInt<u64>() ?? { return Err(RedisError.UnexpectedReply); };
+            this.started = true;
+            this.page = keys.intoItems() ?? { return Err(RedisError.UnexpectedReply); };
+        }
+    }
+}
+
+// ---- Reading replies ----
+
+/// A non-null string-like value as text.
+fn textOf(value: RedisValue) -> Result<String, RedisError> {
+    let bytes = value.intoBytes() ?? { return Err(RedisError.UnexpectedReply); };
+    match (String.fromUtf8(bytes)) {
+        Ok(s) => { return Ok(s); }
+        Err(_) => { return Err(RedisError.NotText); }
+    }
+}
+
+/// A string-like value or null as optional text.
+fn optionalText(value: RedisValue) -> Result<String?, RedisError> {
+    if (value.isNull()) {
+        return Ok(null);
+    }
+    return Ok(Some(textOf(value)?));
+}
+
+/// An array (or set) of string-like values as texts.
+fn textList(value: RedisValue) -> Result<Vector<String>, RedisError> {
+    var items = value.intoItems() ?? { return Err(RedisError.UnexpectedReply); };
+    var out = Vector<String>.create();
+    allocated(out.reserve(items.length))?;
+    for (item in items.drain()) {
+        allocated(out.push(textOf(item)?))?;
+    }
+    return Ok(out);
+}
+
+fn integerOf(value: borrow RedisValue) -> Result<i64, RedisError> {
+    return Ok(value.integer() ?? { return Err(RedisError.UnexpectedReply); });
+}
+
+fn countOf(value: borrow RedisValue) -> Result<u64, RedisError> {
+    let n = integerOf(value)?;
+    return Ok(checkedTruncate<u64>(n) ?? { return Err(RedisError.UnexpectedReply); });
+}
+
+fn boolOf(value: borrow RedisValue) -> Result<bool, RedisError> {
+    return Ok(value.boolean() ?? { return Err(RedisError.UnexpectedReply); });
+}
+
+fn keyed(name: StringView, key: StringView) -> Result<RedisCommand, RedisError> {
+    var cmd = RedisCommand.create(name)?;
+    cmd.arg(key)?;
+    return Ok(cmd);
+}
+
+fn keyedMany(name: StringView, key: StringView, values: Slice<StringView>) -> Result<RedisCommand, RedisError> {
+    var cmd = keyed(name, key)?;
+    cmd.args(values)?;
+    return Ok(cmd);
+}
+
+/// `EVAL`/`EVALSHA`'s arguments after the script: the number of keys, the keys, the other arguments.
+fn scriptArgs(
+    cmd: borrow mut RedisCommand,
+    keys: Slice<StringView>,
+    args: Slice<StringView>,
+) -> Result<void, RedisError> {
+    cmd.uint(keys.length as u64)?;
+    cmd.args(keys)?;
+    cmd.args(args)?;
+    return Ok();
+}
+
+/// Blocking commands wait up to `seconds` on the server; their own timeout is that and a second more, or the
+/// connection's command timeout when that is longer (0, none, stays none).
+fn blockingMillis(commandMillis: u64, seconds: f64) -> u64 {
+    if (commandMillis == 0 || seconds <= 0.0) {
+        return 0; // no limit: a blocking pop with timeout 0 waits for ever
+    }
+    let wait = saturatingTruncate<u64>((seconds * 1000.0).ceil()) + 1000;
+    return if (wait > commandMillis) wait else commandMillis;
+}
+
+impl RedisConnection {
+    // ---- Connection ----
+    /// `PING`: a round trip to the server.
+    public async fn ping(borrow mut this) -> Result<void, RedisError> {
+        let cmd = RedisCommand.create("PING")?;
+        await this.command(cmd)?;
+        return Ok();
+    }
+
+    /// `CLIENT SETNAME name`. The pool does not reuse a connection renamed this way.
+    public async fn clientSetName(borrow mut this, name: StringView) -> Result<void, RedisError> {
+        var cmd = RedisCommand.of(["CLIENT", "SETNAME"][..])?;
+        cmd.arg(name)?;
+        await this.command(cmd)?;
+        return Ok();
+    }
+
+    /// `FLUSHDB`: removes every key of the selected database.
+    public async fn flushDb(borrow mut this) -> Result<void, RedisError> {
+        let cmd = RedisCommand.create("FLUSHDB")?;
+        await this.command(cmd)?;
+        return Ok();
+    }
+
+    /// `DBSIZE`: the number of keys in the selected database.
+    public async fn dbSize(borrow mut this) -> Result<u64, RedisError> {
+        let cmd = RedisCommand.create("DBSIZE")?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `PUBLISH channel message`: gives how many subscribers received it.
+    public async fn publish(borrow mut this, channel: StringView, message: StringView) -> Result<u64, RedisError> {
+        var cmd = keyed("PUBLISH", channel)?;
+        cmd.arg(message)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    // ---- Strings ----
+
+    /// `GET key`: the value, or `null` when the key does not exist.
+    public async fn get(borrow mut this, key: StringView) -> Result<String?, RedisError> {
+        let cmd = keyed("GET", key)?;
+        let reply = await this.command(cmd)?;
+        return optionalText(reply);
+    }
+
+    /// `GET key` as bytes.
+    public async fn getBytes(borrow mut this, key: StringView) -> Result<Vector<u8>?, RedisError> {
+        let cmd = keyed("GET", key)?;
+        let reply = await this.command(cmd)?;
+        if (reply.isNull()) {
+            return Ok(null);
+        }
+        return Ok(Some(reply.intoBytes() ?? { return Err(RedisError.UnexpectedReply); }));
+    }
+
+    /// `SET key value`.
+    public async fn set(borrow mut this, key: StringView, value: StringView) -> Result<void, RedisError> {
+        await this.setBytes(key, value.bytes())?;
+        return Ok();
+    }
+
+    /// `SET key value` with a binary value.
+    public async fn setBytes(borrow mut this, key: StringView, value: Slice<u8>) -> Result<void, RedisError> {
+        var cmd = keyed("SET", key)?;
+        cmd.bytes(value)?;
+        await this.command(cmd)?;
+        return Ok();
+    }
+
+    /// `SET key value` with `options`: gives whether the value was written, which is false only when `NX` or `XX`
+    /// kept it from being.
+    public async fn setWith(
+        borrow mut this,
+        key: StringView,
+        value: StringView,
+        options: SetOptions,
+    ) -> Result<bool, RedisError> {
+        var cmd = keyed("SET", key)?;
+        cmd.arg(value)?;
+        options.addTo(mut cmd)?;
+        let reply = await this.command(cmd)?;
+        return Ok(!reply.isNull());
+    }
+
+    /// `SET key value … GET` with `options`: writes as `setWith` does and gives the value the key had before, or
+    /// `null` when it had none (with `NX` or `XX`, the write may not have happened; Redis 7 is needed for `NX` with
+    /// `GET`).
+    public async fn setGet(
+        borrow mut this,
+        key: StringView,
+        value: StringView,
+        options: SetOptions,
+    ) -> Result<String?, RedisError> {
+        var cmd = keyed("SET", key)?;
+        cmd.arg(value)?;
+        options.addTo(mut cmd)?;
+        cmd.arg("GET")?;
+        let reply = await this.command(cmd)?;
+        return optionalText(reply);
+    }
+
+    /// `SET key value EX seconds`.
+    public async fn setEx(
+        borrow mut this,
+        key: StringView,
+        value: StringView,
+        seconds: u64,
+    ) -> Result<void, RedisError> {
+        await this.setWith(key, value, SetOptions.create().expireSeconds(seconds))?;
+        return Ok();
+    }
+
+    /// `SET key value PX millis`.
+    public async fn pSetEx(
+        borrow mut this,
+        key: StringView,
+        value: StringView,
+        millis: u64,
+    ) -> Result<void, RedisError> {
+        await this.setWith(key, value, SetOptions.create().expireMillis(millis))?;
+        return Ok();
+    }
+
+    /// `SET key value NX`: gives whether the key was new, and so written.
+    public async fn setNx(borrow mut this, key: StringView, value: StringView) -> Result<bool, RedisError> =>
+        await this.setWith(key, value, SetOptions.create().ifAbsent());
+
+    /// `MGET key…`: each key's value, `null` where a key does not exist or does not hold a string.
+    public async fn mget(borrow mut this, keys: Slice<StringView>) -> Result<Vector<String?>, RedisError> {
+        var out = Vector<String?>.create();
+        if (keys.length == 0) {
+            return Ok(out);
+        }
+        var cmd = RedisCommand.create("MGET")?;
+        cmd.args(keys)?;
+        let reply = await this.command(cmd)?;
+        var items = reply.intoItems() ?? { return Err(RedisError.UnexpectedReply); };
+        allocated(out.reserve(items.length))?;
+        for (item in items.drain()) {
+            allocated(out.push(optionalText(item)?))?;
+        }
+        return Ok(out);
+    }
+
+    /// `MSET key value …`: sets `keys[i]` to `values[i]`, atomically. The two slices must be as long.
+    public async fn mset(
+        borrow mut this,
+        keys: Slice<StringView>,
+        values: Slice<StringView>,
+    ) -> Result<void, RedisError> {
+        if (keys.length != values.length) {
+            return Err(RedisError.Config);
+        }
+        if (keys.length == 0) {
+            return Ok();
+        }
+        var cmd = RedisCommand.create("MSET")?;
+        for (i in 0..keys.length) {
+            cmd.arg(keys[i])?;
+            cmd.arg(values[i])?;
+        }
+        await this.command(cmd)?;
+        return Ok();
+    }
+
+    /// `DEL key`: whether the key existed.
+    public async fn del(borrow mut this, key: StringView) -> Result<bool, RedisError> {
+        let cmd = keyed("DEL", key)?;
+        let reply = await this.command(cmd)?;
+        return Ok(countOf(reply)? > 0);
+    }
+
+    /// `DEL key…`: how many of the keys existed.
+    public async fn delMany(borrow mut this, keys: Slice<StringView>) -> Result<u64, RedisError> {
+        if (keys.length == 0) {
+            return Ok(0);
+        }
+        var cmd = RedisCommand.create("DEL")?;
+        cmd.args(keys)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `EXISTS key`.
+    public async fn exists(borrow mut this, key: StringView) -> Result<bool, RedisError> {
+        let cmd = keyed("EXISTS", key)?;
+        let reply = await this.command(cmd)?;
+        return Ok(countOf(reply)? > 0);
+    }
+
+    /// `EXISTS key…`: how many of the keys exist, a key named twice counted twice.
+    public async fn existsMany(borrow mut this, keys: Slice<StringView>) -> Result<u64, RedisError> {
+        if (keys.length == 0) {
+            return Ok(0);
+        }
+        var cmd = RedisCommand.create("EXISTS")?;
+        cmd.args(keys)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `EXPIRE key seconds`: whether the key exists, and so got the lifetime.
+    public async fn expire(borrow mut this, key: StringView, seconds: i64) -> Result<bool, RedisError> {
+        var cmd = keyed("EXPIRE", key)?;
+        cmd.int(seconds)?;
+        let reply = await this.command(cmd)?;
+        return boolOf(reply);
+    }
+
+    /// `PEXPIRE key millis`: whether the key exists, and so got the lifetime.
+    public async fn pexpire(borrow mut this, key: StringView, millis: i64) -> Result<bool, RedisError> {
+        var cmd = keyed("PEXPIRE", key)?;
+        cmd.int(millis)?;
+        let reply = await this.command(cmd)?;
+        return boolOf(reply);
+    }
+
+    /// `PERSIST key`: whether a lifetime was removed.
+    public async fn persist(borrow mut this, key: StringView) -> Result<bool, RedisError> {
+        let cmd = keyed("PERSIST", key)?;
+        let reply = await this.command(cmd)?;
+        return boolOf(reply);
+    }
+
+    /// `TTL key`: the seconds left; -1 for a key with no lifetime, -2 for a key that does not exist.
+    public async fn ttl(borrow mut this, key: StringView) -> Result<i64, RedisError> {
+        let cmd = keyed("TTL", key)?;
+        let reply = await this.command(cmd)?;
+        return integerOf(reply);
+    }
+
+    /// `PTTL key`: as `ttl`, in milliseconds.
+    public async fn pttl(borrow mut this, key: StringView) -> Result<i64, RedisError> {
+        let cmd = keyed("PTTL", key)?;
+        let reply = await this.command(cmd)?;
+        return integerOf(reply);
+    }
+
+    /// `INCR key`.
+    public async fn incr(borrow mut this, key: StringView) -> Result<i64, RedisError> => await this.incrBy(key, 1);
+
+    /// `INCRBY key n`: the new value. A value that is not an integer is `Server(Generic)`, as is an overflow.
+    public async fn incrBy(borrow mut this, key: StringView, n: i64) -> Result<i64, RedisError> {
+        var cmd = keyed("INCRBY", key)?;
+        cmd.int(n)?;
+        let reply = await this.command(cmd)?;
+        return integerOf(reply);
+    }
+
+    /// `DECRBY key n`: the new value.
+    public async fn decrBy(borrow mut this, key: StringView, n: i64) -> Result<i64, RedisError> {
+        var cmd = keyed("DECRBY", key)?;
+        cmd.int(n)?;
+        let reply = await this.command(cmd)?;
+        return integerOf(reply);
+    }
+
+    /// `INCRBYFLOAT key x`: the new value.
+    public async fn incrByFloat(borrow mut this, key: StringView, x: f64) -> Result<f64, RedisError> {
+        var cmd = keyed("INCRBYFLOAT", key)?;
+        cmd.float(x)?;
+        let reply = await this.command(cmd)?;
+        return Ok(reply.double() ?? { return Err(RedisError.UnexpectedReply); });
+    }
+
+    // ---- Lists ----
+
+    /// `LPUSH key value…`: the list's new length.
+    public async fn lpush(borrow mut this, key: StringView, values: Slice<StringView>) -> Result<u64, RedisError> {
+        let cmd = keyedMany("LPUSH", key, values)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `RPUSH key value…`: the list's new length.
+    public async fn rpush(borrow mut this, key: StringView, values: Slice<StringView>) -> Result<u64, RedisError> {
+        let cmd = keyedMany("RPUSH", key, values)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `LPOP key`: the first element, or `null` for an empty list.
+    public async fn lpop(borrow mut this, key: StringView) -> Result<String?, RedisError> {
+        let cmd = keyed("LPOP", key)?;
+        let reply = await this.command(cmd)?;
+        return optionalText(reply);
+    }
+
+    /// `RPOP key`: the last element, or `null` for an empty list.
+    public async fn rpop(borrow mut this, key: StringView) -> Result<String?, RedisError> {
+        let cmd = keyed("RPOP", key)?;
+        let reply = await this.command(cmd)?;
+        return optionalText(reply);
+    }
+
+    /// `LLEN key`.
+    public async fn llen(borrow mut this, key: StringView) -> Result<u64, RedisError> {
+        let cmd = keyed("LLEN", key)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `LINDEX key index`: the element, or `null` past either end. Negative indexes count from the end.
+    public async fn lindex(borrow mut this, key: StringView, index: i64) -> Result<String?, RedisError> {
+        var cmd = keyed("LINDEX", key)?;
+        cmd.int(index)?;
+        let reply = await this.command(cmd)?;
+        return optionalText(reply);
+    }
+
+    /// `LRANGE key start stop`: the elements from `start` to `stop`, both included; -1 is the last.
+    public async fn lrange(
+        borrow mut this,
+        key: StringView,
+        start: i64,
+        stop: i64,
+    ) -> Result<Vector<String>, RedisError> {
+        var cmd = keyed("LRANGE", key)?;
+        cmd.int(start)?;
+        cmd.int(stop)?;
+        let reply = await this.command(cmd)?;
+        return textList(reply);
+    }
+
+    /// `LREM key count value`: removes `count` elements equal to `value` from the head (from the tail when negative;
+    /// all when 0), and gives how many went.
+    public async fn lrem(borrow mut this, key: StringView, count: i64, value: StringView) -> Result<u64, RedisError> {
+        var cmd = keyed("LREM", key)?;
+        cmd.int(count)?;
+        cmd.arg(value)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `BLPOP key… timeout`: waits up to `seconds` (0: for ever) for an element of the first non-empty list, and gives
+    /// the list's key and the element, or `null` when the time ran out. The command's own timeout is extended to
+    /// cover the wait. Run it on a connection of its own: it holds the connection while it waits.
+    public async fn blpop(borrow mut this, keys: Slice<StringView>, seconds: f64) -> Result<RedisPair?, RedisError> =>
+        await this.blockingPop("BLPOP", keys, seconds);
+
+    /// `BRPOP key… timeout`: as `blpop`, from the tail.
+    public async fn brpop(borrow mut this, keys: Slice<StringView>, seconds: f64) -> Result<RedisPair?, RedisError> =>
+        await this.blockingPop("BRPOP", keys, seconds);
+
+    async fn blockingPop(
+        borrow mut this,
+        name: StringView,
+        keys: Slice<StringView>,
+        seconds: f64,
+    ) -> Result<RedisPair?, RedisError> {
+        var cmd = RedisCommand.create(name)?;
+        cmd.args(keys)?;
+        cmd.float(seconds)?;
+        let reply = await this.commandWithin(cmd, blockingMillis(this.commandMillisecondLimit(), seconds))?;
+        if (reply.isNull()) {
+            return Ok(null);
+        }
+        var items = reply.intoItems() ?? { return Err(RedisError.UnexpectedReply); };
+        if (items.length != 2) {
+            return Err(RedisError.UnexpectedReply);
+        }
+        let value = textOf(items.pop()!)?;
+        let key = textOf(items.pop()!)?;
+        return Ok(Some(RedisPair { key: key, value: value }));
+    }
+
+    // ---- Sorted sets ----
+
+    /// `ZADD key score member`: 1 when the member is new, 0 when its score was updated.
+    public async fn zadd(borrow mut this, key: StringView, score: f64, member: StringView) -> Result<u64, RedisError> {
+        var cmd = keyed("ZADD", key)?;
+        cmd.float(score)?;
+        cmd.arg(member)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `ZADD key score member …`: `scores[i]` for `members[i]`; gives how many members are new.
+    public async fn zaddMany(
+        borrow mut this,
+        key: StringView,
+        scores: Slice<f64>,
+        members: Slice<StringView>,
+    ) -> Result<u64, RedisError> {
+        if (scores.length != members.length) {
+            return Err(RedisError.Config);
+        }
+        var cmd = keyed("ZADD", key)?;
+        for (i in 0..scores.length) {
+            cmd.float(scores[i])?;
+            cmd.arg(members[i])?;
+        }
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `ZREM key member…`: how many were removed.
+    public async fn zrem(borrow mut this, key: StringView, members: Slice<StringView>) -> Result<u64, RedisError> {
+        let cmd = keyedMany("ZREM", key, members)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `ZSCORE key member`: the score, or `null` when the member is not in the set.
+    public async fn zscore(borrow mut this, key: StringView, member: StringView) -> Result<f64?, RedisError> {
+        var cmd = keyed("ZSCORE", key)?;
+        cmd.arg(member)?;
+        let reply = await this.command(cmd)?;
+        if (reply.isNull()) {
+            return Ok(null);
+        }
+        return Ok(Some(reply.double() ?? { return Err(RedisError.UnexpectedReply); }));
+    }
+
+    /// `ZINCRBY key by member`: the new score.
+    public async fn zincrBy(borrow mut this, key: StringView, by: f64, member: StringView) -> Result<f64, RedisError> {
+        var cmd = keyed("ZINCRBY", key)?;
+        cmd.float(by)?;
+        cmd.arg(member)?;
+        let reply = await this.command(cmd)?;
+        return Ok(reply.double() ?? { return Err(RedisError.UnexpectedReply); });
+    }
+
+    /// `ZCARD key`: the number of members.
+    public async fn zcard(borrow mut this, key: StringView) -> Result<u64, RedisError> {
+        let cmd = keyed("ZCARD", key)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `ZCOUNT key min max`: how many members score between `min` and `max`, which are as Redis reads them: a
+    /// number, `(5` for an open bound, `-inf`, `+inf`.
+    public async fn zcount(
+        borrow mut this,
+        key: StringView,
+        min: StringView,
+        max: StringView,
+    ) -> Result<u64, RedisError> {
+        var cmd = keyed("ZCOUNT", key)?;
+        cmd.arg(min)?;
+        cmd.arg(max)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `ZRANGE key start stop`: the members by rank, lowest score first; -1 is the last.
+    public async fn zrange(
+        borrow mut this,
+        key: StringView,
+        start: i64,
+        stop: i64,
+    ) -> Result<Vector<String>, RedisError> {
+        var cmd = keyed("ZRANGE", key)?;
+        cmd.int(start)?;
+        cmd.int(stop)?;
+        let reply = await this.command(cmd)?;
+        return textList(reply);
+    }
+
+    /// `ZRANGEBYSCORE key min max`: the members scoring between `min` and `max` (as `zcount` reads them), lowest
+    /// first.
+    public async fn zrangeByScore(
+        borrow mut this,
+        key: StringView,
+        min: StringView,
+        max: StringView,
+    ) -> Result<Vector<String>, RedisError> {
+        var cmd = keyed("ZRANGEBYSCORE", key)?;
+        cmd.arg(min)?;
+        cmd.arg(max)?;
+        let reply = await this.command(cmd)?;
+        return textList(reply);
+    }
+
+    /// `ZRANGEBYSCORE key min max LIMIT offset count`.
+    public async fn zrangeByScoreLimit(
+        borrow mut this,
+        key: StringView,
+        min: StringView,
+        max: StringView,
+        offset: u64,
+        count: u64,
+    ) -> Result<Vector<String>, RedisError> {
+        var cmd = keyed("ZRANGEBYSCORE", key)?;
+        cmd.arg(min)?;
+        cmd.arg(max)?;
+        cmd.arg("LIMIT")?;
+        cmd.uint(offset)?;
+        cmd.uint(count)?;
+        let reply = await this.command(cmd)?;
+        return textList(reply);
+    }
+
+    /// `ZREMRANGEBYRANK key start stop`: how many were removed.
+    public async fn zremRangeByRank(
+        borrow mut this,
+        key: StringView,
+        start: i64,
+        stop: i64,
+    ) -> Result<u64, RedisError> {
+        var cmd = keyed("ZREMRANGEBYRANK", key)?;
+        cmd.int(start)?;
+        cmd.int(stop)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `ZREMRANGEBYSCORE key min max`: how many were removed.
+    public async fn zremRangeByScore(
+        borrow mut this,
+        key: StringView,
+        min: StringView,
+        max: StringView,
+    ) -> Result<u64, RedisError> {
+        var cmd = keyed("ZREMRANGEBYSCORE", key)?;
+        cmd.arg(min)?;
+        cmd.arg(max)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    // ---- Hashes ----
+
+    /// `HSET key field value`: 1 when the field is new, 0 when it was updated.
+    public async fn hset(
+        borrow mut this,
+        key: StringView,
+        field: StringView,
+        value: StringView,
+    ) -> Result<u64, RedisError> {
+        var cmd = keyed("HSET", key)?;
+        cmd.arg(field)?;
+        cmd.arg(value)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `HSET key field value …`: `values[i]` for `fields[i]`; gives how many fields are new.
+    public async fn hsetMany(
+        borrow mut this,
+        key: StringView,
+        fields: Slice<StringView>,
+        values: Slice<StringView>,
+    ) -> Result<u64, RedisError> {
+        if (fields.length != values.length || fields.length == 0) {
+            return Err(RedisError.Config);
+        }
+        var cmd = keyed("HSET", key)?;
+        for (i in 0..fields.length) {
+            cmd.arg(fields[i])?;
+            cmd.arg(values[i])?;
+        }
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `HGET key field`: the value, or `null`.
+    public async fn hget(borrow mut this, key: StringView, field: StringView) -> Result<String?, RedisError> {
+        var cmd = keyed("HGET", key)?;
+        cmd.arg(field)?;
+        let reply = await this.command(cmd)?;
+        return optionalText(reply);
+    }
+
+    /// `HDEL key field…`: how many fields were removed.
+    public async fn hdel(borrow mut this, key: StringView, fields: Slice<StringView>) -> Result<u64, RedisError> {
+        let cmd = keyedMany("HDEL", key, fields)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `HGETALL key`: every field and its value (none for a key that does not exist).
+    public async fn hgetAll(borrow mut this, key: StringView) -> Result<Vector<RedisPair>, RedisError> {
+        let cmd = keyed("HGETALL", key)?;
+        let reply = await this.command(cmd)?;
+        var items = reply.intoItems() ?? { return Err(RedisError.UnexpectedReply); };
+        if (items.length % 2 != 0) {
+            return Err(RedisError.UnexpectedReply);
+        }
+        var out = Vector<RedisPair>.create();
+        allocated(out.reserve(items.length / 2))?;
+        var field = String.create();
+        var odd = false;
+        for (item in items.drain()) {
+            if (!odd) {
+                field = textOf(item)?;
+            } else {
+                var name = String.create();
+                name = field;
+                field = String.create();
+                allocated(out.push(RedisPair { key: name, value: textOf(item)? }))?;
+            }
+            odd = !odd;
+        }
+        return Ok(out);
+    }
+
+    /// `HINCRBY key field n`: the new value.
+    public async fn hincrBy(borrow mut this, key: StringView, field: StringView, n: i64) -> Result<i64, RedisError> {
+        var cmd = keyed("HINCRBY", key)?;
+        cmd.arg(field)?;
+        cmd.int(n)?;
+        let reply = await this.command(cmd)?;
+        return integerOf(reply);
+    }
+
+    /// `HEXISTS key field`.
+    public async fn hexists(borrow mut this, key: StringView, field: StringView) -> Result<bool, RedisError> {
+        var cmd = keyed("HEXISTS", key)?;
+        cmd.arg(field)?;
+        let reply = await this.command(cmd)?;
+        return boolOf(reply);
+    }
+
+    /// `HLEN key`: the number of fields.
+    public async fn hlen(borrow mut this, key: StringView) -> Result<u64, RedisError> {
+        let cmd = keyed("HLEN", key)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    // ---- Sets ----
+
+    /// `SADD key member…`: how many members are new.
+    public async fn sadd(borrow mut this, key: StringView, members: Slice<StringView>) -> Result<u64, RedisError> {
+        let cmd = keyedMany("SADD", key, members)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `SREM key member…`: how many were removed.
+    public async fn srem(borrow mut this, key: StringView, members: Slice<StringView>) -> Result<u64, RedisError> {
+        let cmd = keyedMany("SREM", key, members)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    /// `SMEMBERS key`: the members, in no particular order.
+    public async fn smembers(borrow mut this, key: StringView) -> Result<Vector<String>, RedisError> {
+        let cmd = keyed("SMEMBERS", key)?;
+        let reply = await this.command(cmd)?;
+        return textList(reply);
+    }
+
+    /// `SISMEMBER key member`.
+    public async fn sismember(borrow mut this, key: StringView, member: StringView) -> Result<bool, RedisError> {
+        var cmd = keyed("SISMEMBER", key)?;
+        cmd.arg(member)?;
+        let reply = await this.command(cmd)?;
+        return boolOf(reply);
+    }
+
+    /// `SCARD key`: the number of members.
+    public async fn scard(borrow mut this, key: StringView) -> Result<u64, RedisError> {
+        let cmd = keyed("SCARD", key)?;
+        let reply = await this.command(cmd)?;
+        return countOf(reply);
+    }
+
+    // ---- Transactions ----
+
+    /// `WATCH key…`: a later `transaction` runs only if none of the keys changed meanwhile.
+    public async fn watch(borrow mut this, keys: Slice<StringView>) -> Result<void, RedisError> {
+        var cmd = RedisCommand.create("WATCH")?;
+        cmd.args(keys)?;
+        await this.command(cmd)?;
+        return Ok();
+    }
+
+    /// `UNWATCH`.
+    public async fn unwatch(borrow mut this) -> Result<void, RedisError> {
+        let cmd = RedisCommand.create("UNWATCH")?;
+        await this.command(cmd)?;
+        return Ok();
+    }
+
+    // ---- Scripts ----
+
+    /// `EVAL source numkeys key… arg…`: the script's result. Lua's `false` and `nil` come back as `Null`, a table as
+    /// an `Array`; a script that raises an error is `Server`, with its message in `lastError()`.
+    public async fn eval(
+        borrow mut this,
+        source: StringView,
+        keys: Slice<StringView>,
+        args: Slice<StringView>,
+    ) -> Result<RedisValue, RedisError> {
+        var cmd = RedisCommand.create("EVAL")?;
+        cmd.arg(source)?;
+        scriptArgs(mut cmd, keys, args)?;
+        return await this.command(cmd);
+    }
+
+    /// `EVALSHA sha numkeys key… arg…`. A script the server does not have is `Server(NoScript)`.
+    public async fn evalSha(
+        borrow mut this,
+        sha: StringView,
+        keys: Slice<StringView>,
+        args: Slice<StringView>,
+    ) -> Result<RedisValue, RedisError> {
+        var cmd = RedisCommand.create("EVALSHA")?;
+        cmd.arg(sha)?;
+        scriptArgs(mut cmd, keys, args)?;
+        return await this.command(cmd);
+    }
+
+    /// Runs `script`: `EVALSHA` with its hash, and `EVAL` with its source when the server answers `NOSCRIPT` (which
+    /// also caches it for the next run).
+    public async fn runScript(
+        borrow mut this,
+        script: borrow RedisScript,
+        keys: Slice<StringView>,
+        args: Slice<StringView>,
+    ) -> Result<RedisValue, RedisError> {
+        var cmd = RedisCommand.create("EVALSHA")?;
+        cmd.arg(script.hash())?;
+        scriptArgs(mut cmd, keys, args)?;
+        let reply = await this.raw(cmd)?;
+        if (reply.isError()) {
+            let message = reply.bytes()!;
+            if (RedisErrors.kindOf(message) is ServerErrorKind.NoScript) {
+                return await this.eval(script.text(), keys, args);
+            }
+        }
+        return this.checked(reply);
+    }
+
+    /// `SCRIPT LOAD source`: caches the script on the server and gives its SHA-1.
+    public async fn scriptLoad(borrow mut this, source: StringView) -> Result<String, RedisError> {
+        var cmd = RedisCommand.of(["SCRIPT", "LOAD"][..])?;
+        cmd.arg(source)?;
+        let reply = await this.command(cmd)?;
+        return textOf(reply);
+    }
+
+    fn commandMillisecondLimit(borrow this) -> u64 => this.timeoutSetting();
+}
+
+/// A digest as lowercase hexadecimal digits, as Redis names scripts.
+fn hexDigest(digest: [u8; 20]) -> [u8; 40] {
+    let digits = "0123456789abcdef";
+    var out = [0u8; 40];
+    for (i in 0..20) {
+        out[2 * i] = digits[(digest[i] >> 4) as usize];
+        out[2 * i + 1] = digits[(digest[i] & 15) as usize];
+    }
+    return out;
+}
+
+/// The SHA-1 of `data` as Redis names a script: 40 lowercase hexadecimal digits.
+fn sha1Hex(data: Slice<u8>) -> [u8; 40] => hexDigest(Sha1.of(data));

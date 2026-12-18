@@ -1,0 +1,244 @@
+/// A message received on a subscription.
+public struct RedisMessage {
+    /// The pattern it matched, for a `psubscribe`; empty for a `subscribe`.
+    public pattern: String;
+    /// The channel it was published on.
+    public channel: String;
+    public payload: Vector<u8>;
+    /// Whether it came through a pattern (`pmessage`).
+    public matched: bool;
+
+    public fn create() -> RedisMessage => RedisMessage {
+        pattern: String.create(),
+        channel: String.create(),
+        payload: Vector<u8>.create(),
+        matched: false,
+    };
+
+    /// The payload as text, or `null` when it is not UTF-8.
+    public fn text(borrow this) -> StringView? => StringView.fromUtf8(this.payload.view());
+}
+
+/// A connection given over to pub/sub: `SUBSCRIBE` and `PSUBSCRIBE`, then the messages as they come.
+///
+/// ```ceesafe
+/// var subscriber = await RedisSubscriber.connect(config)?;
+/// await subscriber.subscribe(["orders", "refunds"][..])?;
+/// var message = RedisMessage.create();
+/// loop {
+///     await subscriber.next(mut message)?;
+///     … message.channel, message.text() …
+/// }
+/// ```
+///
+/// It works over RESP2 (messages as arrays) and RESP3 (messages as pushes) alike. Waiting in `next` may be
+/// cancelled, or put under `Async.timeout`, and the subscriber stays usable: bytes are taken from the socket only
+/// once a whole message has arrived. Messages that arrive while `subscribe` waits for its confirmation are kept for
+/// `next`.
+public struct RedisSubscriber {
+    private session: RedisConnection;
+    private queued: Vector<RedisValue>;
+    private channels: Vector<String>;
+    private patterns: Vector<String>;
+
+    /// Connects with `config` for a subscriber.
+    public async fn connect(config: borrow RedisConfig) -> Result<RedisSubscriber, RedisError> {
+        let connection = await RedisConnection.connect(config)?;
+        return Ok(RedisSubscriber.over(connection));
+    }
+
+    /// Makes `connection` a subscriber. It should have no exchange in progress.
+    public fn over(connection: RedisConnection) -> RedisSubscriber {
+        var c = connection;
+        c.markSubscribed();
+        return RedisSubscriber {
+            session: c,
+            queued: Vector<RedisValue>.create(),
+            channels: Vector<String>.create(),
+            patterns: Vector<String>.create(),
+        };
+    }
+
+    /// `SUBSCRIBE channel…`, waiting until the server confirms each.
+    public async fn subscribe(borrow mut this, channels: Slice<StringView>) -> Result<void, RedisError> {
+        await this.change("SUBSCRIBE", channels, channels.length)?;
+        return Ok();
+    }
+
+    /// `PSUBSCRIBE pattern…` (glob-style: `orders.*`), waiting until the server confirms each.
+    public async fn psubscribe(borrow mut this, patterns: Slice<StringView>) -> Result<void, RedisError> {
+        await this.change("PSUBSCRIBE", patterns, patterns.length)?;
+        return Ok();
+    }
+
+    /// `UNSUBSCRIBE channel…`, or from every channel when `channels` is empty.
+    public async fn unsubscribe(borrow mut this, channels: Slice<StringView>) -> Result<void, RedisError> {
+        var expect = channels.length;
+        if (expect == 0) {
+            expect = if (this.channels.length > 0) this.channels.length else 1;
+        }
+        await this.change("UNSUBSCRIBE", channels, expect)?;
+        return Ok();
+    }
+
+    /// `PUNSUBSCRIBE pattern…`, or from every pattern when `patterns` is empty.
+    public async fn punsubscribe(borrow mut this, patterns: Slice<StringView>) -> Result<void, RedisError> {
+        var expect = patterns.length;
+        if (expect == 0) {
+            expect = if (this.patterns.length > 0) this.patterns.length else 1;
+        }
+        await this.change("PUNSUBSCRIBE", patterns, expect)?;
+        return Ok();
+    }
+
+    /// The channels subscribed to.
+    public fn channelCount(borrow this) -> usize => this.channels.length;
+
+    /// The patterns subscribed to.
+    public fn patternCount(borrow this) -> usize => this.patterns.length;
+
+    /// Waits for the next message, and moves it into `into`.
+    public async fn next(borrow mut this, into: borrow mut RedisMessage) -> Result<void, RedisError> {
+        loop {
+            var value = RedisValue.Null;
+            if (this.queued.length > 0) {
+                value = this.queued.remove(0);
+            } else {
+                value = await this.session.nextValue()?;
+            }
+            if (value.isError()) {
+                this.session.checked(value)?;
+                return Err(RedisError.Protocol);
+            }
+            match (this.notice(value)?) {
+                Some(message) => {
+                    this.deliver(message, into)?;
+                    return Ok();
+                }
+                null => {}
+            }
+        }
+    }
+
+    /// Sends `name` with `topics` and reads values until `expect` confirmations of it came; messages read meanwhile
+    /// are queued.
+    async fn change(
+        borrow mut this,
+        name: StringView,
+        topics: Slice<StringView>,
+        expect: usize,
+    ) -> Result<void, RedisError> {
+        var cmd = RedisCommand.create(name)?;
+        cmd.args(topics)?;
+        await this.session.post(cmd)?;
+        var lower = Vector<u8>.create();
+        for (c in name.bytes()) {
+            allocated(lower.push(if (c >= 'A' && c <= 'Z') c + 32 else c))?;
+        }
+        var left = expect;
+        while (left > 0) {
+            let value = await this.session.nextValue()?;
+            if (value.isError()) {
+                this.session.checked(value)?;
+                return Err(RedisError.Protocol);
+            }
+            if (isKind(borrow value, lower.view())) {
+                left -= 1;
+            }
+            match (this.notice(value)?) {
+                Some(message) => { allocated(this.queued.push(message))?; }
+                null => {}
+            }
+        }
+        return Ok();
+    }
+
+    /// Takes in a confirmation (and gives `null`), or gives back a message.
+    fn notice(borrow mut this, value: RedisValue) -> Result<RedisValue?, RedisError> {
+        let items = value.items() ?? { return Err(RedisError.Protocol); };
+        if (items.length < 2) {
+            return Err(RedisError.Protocol);
+        }
+        let kind = items[0].bytes() ?? { return Err(RedisError.Protocol); };
+        if (kind == "message".bytes() || kind == "pmessage".bytes() || kind == "smessage".bytes()) {
+            return Ok(Some(value));
+        }
+        if (kind == "pong".bytes()) {
+            return Ok(null);
+        }
+        let topic = items[1].bytes() ?? "".bytes(); // null after an UNSUBSCRIBE from nothing
+        if (kind == "subscribe".bytes()) {
+            addName(mut this.channels, topic)?;
+        } else if (kind == "psubscribe".bytes()) {
+            addName(mut this.patterns, topic)?;
+        } else if (kind == "unsubscribe".bytes()) {
+            removeName(mut this.channels, topic);
+        } else if (kind == "punsubscribe".bytes()) {
+            removeName(mut this.patterns, topic);
+        }
+        // Other pushes (a RESP3 `invalidate` of client-side caching) are not messages: they are skipped.
+        return Ok(null);
+    }
+
+    fn deliver(borrow mut this, value: RedisValue, into: borrow mut RedisMessage) -> Result<void, RedisError> {
+        var items = value.intoItems() ?? { return Err(RedisError.Protocol); };
+        let pattern = items.length == 4;
+        if (items.length != 3 && !pattern) {
+            return Err(RedisError.Protocol);
+        }
+        into.pattern.clear();
+        into.channel.clear();
+        into.matched = pattern;
+        into.payload = items.pop()!.intoBytes() ?? { return Err(RedisError.Protocol); };
+        let channel = items.pop()!.intoBytes() ?? { return Err(RedisError.Protocol); };
+        into.channel = String.fromUtf8(channel).mapErr(notText)?;
+        if (pattern) {
+            let matched = items.pop()!.intoBytes() ?? { return Err(RedisError.Protocol); };
+            into.pattern = String.fromUtf8(matched).mapErr(notText)?;
+        }
+        return Ok();
+    }
+
+    /// The connection, for its state (`isReady`, `isTls`, `protocol`).
+    public fn connection(borrow this) -> borrow RedisConnection => borrow this.session;
+}
+
+fn notText(bytes: Vector<u8>) -> RedisError => RedisError.NotText;
+
+fn isKind(value: borrow RedisValue, kind: Slice<u8>) -> bool {
+    match (value.items()) {
+        Some(items) => {
+            if (items.length == 0) {
+                return false;
+            }
+            match (items[0].bytes()) {
+                Some(b) => { return b == kind; }
+                null => { return false; }
+            }
+        }
+        null => { return false; }
+    }
+}
+
+fn addName(names: borrow mut Vector<String>, name: Slice<u8>) -> Result<void, RedisError> {
+    for (n in names.view()) {
+        if (n.view().bytes() == name) {
+            return Ok();
+        }
+    }
+    let text = StringView.fromUtf8(name) ?? { return Err(RedisError.NotText); };
+    var copy = String.create();
+    allocated(copy.append(text))?;
+    return allocated(names.push(copy));
+}
+
+fn removeName(names: borrow mut Vector<String>, name: Slice<u8>) {
+    var i: usize = 0;
+    while (i < names.length) {
+        if (names[i].view().bytes() == name) {
+            let _ = names.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}

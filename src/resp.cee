@@ -1,0 +1,552 @@
+// RESP2 and RESP3 (https://redis.io/docs/latest/develop/reference/protocol-spec/): reading replies and writing
+// commands.
+//
+// A reply is read in two steps. `Resp.measure` walks the bytes received so far without allocating, and says whether
+// they hold a whole value and how long it is; only then does `Resp.decode` build the `RedisValue`. A reply that
+// arrives in pieces is measured again as each piece comes, and decoded once.
+
+/// The longest bulk string accepted: Redis's own default `proto-max-bulk-len`.
+const MAX_BULK: i64 = 512 * 1024 * 1024;
+/// The most elements one aggregate may announce.
+const MAX_ELEMENTS: i64 = 1024 * 1024 * 1024;
+/// The longest header line (type byte, length or simple value) before it must end: simple strings and errors are
+/// short, so a line longer than this is a stream out of step.
+const MAX_LINE: usize = 64 * 1024 * 1024;
+/// The deepest nesting decoded.
+const MAX_DEPTH: u32 = 512;
+
+/// Reading and writing RESP.
+public struct Resp {
+    /// The length in bytes of the complete value at the start of `bytes`, or `null` when more bytes are needed to
+    /// finish it. `Protocol` for bytes that are not RESP; `TooLarge` for a value over the limits.
+    public fn measure(bytes: Slice<u8>) -> Result<usize?, RedisError> {
+        var at: usize = 0;
+        var need: u64 = 1; // values still to read
+        while (need > 0) {
+            if (at >= bytes.length) {
+                return Ok(null);
+            }
+            let kind = bytes[at];
+            let lineEnd = match (lineEndAt(bytes, at + 1)?) {
+                Some(e) => e,
+                null => { return Ok(null); }
+            };
+            let line = bytes[at + 1..lineEnd];
+            at = lineEnd + 2;
+            need -= 1;
+            if (kind == '+' || kind == '-' || kind == ':' || kind == '_' || kind == ',' || kind == '#' || kind == '(') {
+                continue;
+            }
+            if (kind == '$' || kind == '!' || kind == '=') {
+                let n = lengthOf(line)?;
+                if (n == -1 && kind == '$') {
+                    continue;
+                }
+                if (n < 0) {
+                    return Err(RedisError.Protocol);
+                }
+                if (n > MAX_BULK) {
+                    return Err(RedisError.TooLarge);
+                }
+                let size = truncate<u64>(n);
+                if (((bytes.length - at) as u64) < size + 2) {
+                    return Ok(null);
+                }
+                let end = at + checkedTruncate<usize>(size)!;
+                if (bytes[end] != '\r' || bytes[end + 1] != '\n') {
+                    return Err(RedisError.Protocol);
+                }
+                at = end + 2;
+                continue;
+            }
+            if (kind == '*' || kind == '~' || kind == '>' || kind == '%' || kind == '|') {
+                let n = lengthOf(line)?;
+                if (n == -1 && kind == '*') {
+                    continue;
+                }
+                if (n < 0) {
+                    return Err(RedisError.Protocol);
+                }
+                if (n > MAX_ELEMENTS) {
+                    return Err(RedisError.TooLarge);
+                }
+                let count = truncate<u64>(n);
+                if (kind == '%') {
+                    need += 2 * count;
+                } else if (kind == '|') {
+                    need += 2 * count + 1; // the attribute's pairs, then the value it annotates
+                } else {
+                    need += count;
+                }
+                continue;
+            }
+            return Err(RedisError.Protocol);
+        }
+        return Ok(at);
+    }
+
+    /// Decodes the value at the start of `bytes`, which `measure` found complete, and gives it with its length.
+    public fn decode(bytes: Slice<u8>) -> Result<(RedisValue, usize), RedisError> {
+        var at: usize = 0;
+        let value = decodeAt(bytes, mut at, 0)?;
+        return Ok((value, at));
+    }
+
+    /// Measures and decodes the value at the start of `bytes`: `null` when it is not complete yet.
+    public fn parse(bytes: Slice<u8>) -> Result<(RedisValue, usize)?, RedisError> {
+        match (Resp.measure(bytes)?) {
+            Some(_) => {
+                let (value, used) = Resp.decode(bytes)?;
+                return Ok(Some((value, used)));
+            }
+            null => { return Ok(null); }
+        }
+    }
+
+    /// Appends `value` in RESP: RESP3's types where it has them. Commands are written with `RedisCommand`; this is for
+    /// tests and for servers.
+    public fn encode(value: borrow RedisValue, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        match (value) {
+            RedisValue.Simple(b) => { return line(out, '+', b.view()); }
+            RedisValue.Error(b) => { return line(out, '-', b.view()); }
+            RedisValue.Integer(n) => {
+                var digits = [0u8; 24];
+                let used = decimal(mut digits, n);
+                return line(out, ':', digits[24 - used..]);
+            }
+            RedisValue.Bulk(b) => { return blob(out, '$', b.view()); }
+            RedisValue.Null => { return line(out, '_', "".bytes()); }
+            RedisValue.Double(d) => {
+                var text = String.create();
+                formatDouble(mut text, d)?;
+                return line(out, ',', text.view().bytes());
+            }
+            RedisValue.Boolean(b) => { return line(out, '#', if (b) "t".bytes() else "f".bytes()); }
+            RedisValue.BigNumber(b) => { return line(out, '(', b.view()); }
+            RedisValue.Verbatim(f, t) => {
+                header(out, '=', (f.length + 1 + t.length) as u64)?;
+                out.extend(f.view())?;
+                out.push(':')?;
+                out.extend(t.view())?;
+                return out.extend("\r\n".bytes());
+            }
+            RedisValue.Array(v) => { return aggregate(out, '*', v.view(), 1); }
+            RedisValue.Set(v) => { return aggregate(out, '~', v.view(), 1); }
+            RedisValue.Push(v) => { return aggregate(out, '>', v.view(), 1); }
+            RedisValue.Map(v) => { return aggregate(out, '%', v.view(), 2); }
+        }
+    }
+}
+
+/// Where the line that starts at `from` ends (the index of its `\r`), or `null` when its end has not arrived.
+fn lineEndAt(bytes: Slice<u8>, from: usize) -> Result<usize?, RedisError> {
+    if (from >= bytes.length) {
+        return Ok(null);
+    }
+    match (bytes[from..].indexOfByte('\n')) {
+        Some(n) => {
+            let end = from + n;
+            if (n == 0 || bytes[end - 1] != '\r') {
+                return Err(RedisError.Protocol);
+            }
+            return Ok(end - 1);
+        }
+        null => {
+            if (bytes.length - from > MAX_LINE) {
+                return Err(RedisError.Protocol);
+            }
+            return Ok(null);
+        }
+    }
+}
+
+/// A length or count line: a decimal integer, `-1` for RESP2's nulls.
+fn lengthOf(line: Slice<u8>) -> Result<i64, RedisError> {
+    match (line.parseInt<i64>()) {
+        Some(n) => { return Ok(n); }
+        null => { return Err(RedisError.Protocol); }
+    }
+}
+
+fn decodeAt(bytes: Slice<u8>, at: borrow mut usize, depth: u32) -> Result<RedisValue, RedisError> {
+    if (depth > MAX_DEPTH) {
+        return Err(RedisError.TooLarge);
+    }
+    if (at >= bytes.length) {
+        return Err(RedisError.Protocol);
+    }
+    let kind = bytes[at];
+    let lineEnd = match (lineEndAt(bytes, at + 1)?) {
+        Some(e) => e,
+        null => { return Err(RedisError.Protocol); }
+    };
+    let line = bytes[at + 1..lineEnd];
+    at = lineEnd + 2;
+    if (kind == '+') {
+        return Ok(RedisValue.Simple(copied(line)?));
+    }
+    if (kind == '-') {
+        return Ok(RedisValue.Error(copied(line)?));
+    }
+    if (kind == ':') {
+        return Ok(RedisValue.Integer(lengthOf(line)?));
+    }
+    if (kind == '_') {
+        return Ok(RedisValue.Null);
+    }
+    if (kind == ',') {
+        match (parseDouble(line)) {
+            Some(d) => { return Ok(RedisValue.Double(d)); }
+            null => { return Err(RedisError.Protocol); }
+        }
+    }
+    if (kind == '#') {
+        if (line == "t".bytes()) {
+            return Ok(RedisValue.Boolean(true));
+        }
+        if (line == "f".bytes()) {
+            return Ok(RedisValue.Boolean(false));
+        }
+        return Err(RedisError.Protocol);
+    }
+    if (kind == '(') {
+        if (line.length == 0) {
+            return Err(RedisError.Protocol);
+        }
+        return Ok(RedisValue.BigNumber(copied(line)?));
+    }
+    if (kind == '$' || kind == '!' || kind == '=') {
+        let n = lengthOf(line)?;
+        if (n == -1 && kind == '$') {
+            return Ok(RedisValue.Null);
+        }
+        if (n < 0 || n > MAX_BULK) {
+            return Err(RedisError.Protocol);
+        }
+        let size = checkedTruncate<usize>(n)!;
+        if (bytes.length - at < size + 2) {
+            return Err(RedisError.Protocol);
+        }
+        let body = bytes[at..at + size];
+        at = at + size + 2;
+        if (kind == '$') {
+            return Ok(RedisValue.Bulk(copied(body)?));
+        }
+        if (kind == '!') {
+            return Ok(RedisValue.Error(copied(body)?));
+        }
+        if (body.length < 4 || body[3] != ':') {
+            return Err(RedisError.Protocol);
+        }
+        return Ok(RedisValue.Verbatim(copied(body[0..3])?, copied(body[4..])?));
+    }
+    if (kind == '*' || kind == '~' || kind == '>' || kind == '%' || kind == '|') {
+        let n = lengthOf(line)?;
+        if (n == -1 && kind == '*') {
+            return Ok(RedisValue.Null);
+        }
+        if (n < 0 || n > MAX_ELEMENTS) {
+            return Err(RedisError.Protocol);
+        }
+        let pairs = kind == '%' || kind == '|';
+        var count = checkedTruncate<usize>(n)!;
+        if (pairs) {
+            count = count * 2;
+        }
+        var items = Vector<RedisValue>.create();
+        // The count was checked against the bytes by `measure`, but reserve only what a small reply needs, so a
+        // count the bytes cannot hold never allocates.
+        allocated(items.reserve(if (count < 1024) count else 1024))?;
+        for (i in 0..count) {
+            let item = decodeAt(bytes, at, depth + 1)?;
+            allocated(items.push(item))?;
+        }
+        if (kind == '|') {
+            return decodeAt(bytes, at, depth); // the attribute is dropped; the value it annotates follows
+        }
+        if (kind == '*') {
+            return Ok(RedisValue.Array(items));
+        }
+        if (kind == '~') {
+            return Ok(RedisValue.Set(items));
+        }
+        if (kind == '>') {
+            return Ok(RedisValue.Push(items));
+        }
+        return Ok(RedisValue.Map(items));
+    }
+    return Err(RedisError.Protocol);
+}
+
+fn copied(bytes: Slice<u8>) -> Result<Vector<u8>, RedisError> {
+    var out = Vector<u8>.create();
+    allocated(out.extend(bytes))?;
+    return Ok(out);
+}
+
+/// Writes `n` in decimal at the end of `digits`; gives how many bytes it used.
+fn decimal(digits: borrow mut [u8; 24], n: i64) -> usize {
+    var value = n.unsignedAbs();
+    var at: usize = 24;
+    loop {
+        at -= 1;
+        digits[at] = '0' + truncate<u8>(value % 10);
+        value = value / 10;
+        if (value == 0) {
+            break;
+        }
+    }
+    if (n < 0) {
+        at -= 1;
+        digits[at] = '-';
+    }
+    return 24 - at;
+}
+
+/// Writes `d` as Redis reads a double: the shortest decimal that reads back as `d`, or `inf`, `-inf` or `nan`.
+fn formatDouble(out: borrow mut String, d: f64) -> Result<void, AllocError> {
+    if (d != d) {
+        return out.append("nan");
+    }
+    if (d == 1.0 / 0.0) {
+        return out.append("inf");
+    }
+    if (d == -1.0 / 0.0) {
+        return out.append("-inf");
+    }
+    return out.format("{}", d);
+}
+
+fn header(out: borrow mut Vector<u8>, kind: u8, n: u64) -> Result<void, AllocError> {
+    out.push(kind)?;
+    out.add().number(n).text("\r\n").done()?;
+    return Ok();
+}
+
+fn line(out: borrow mut Vector<u8>, kind: u8, text: Slice<u8>) -> Result<void, AllocError> {
+    out.push(kind)?;
+    out.extend(text)?;
+    return out.extend("\r\n".bytes());
+}
+
+fn blob(out: borrow mut Vector<u8>, kind: u8, bytes: Slice<u8>) -> Result<void, AllocError> {
+    header(out, kind, bytes.length as u64)?;
+    out.extend(bytes)?;
+    return out.extend("\r\n".bytes());
+}
+
+fn aggregate(out: borrow mut Vector<u8>, kind: u8, items: Slice<RedisValue>, per: usize) -> Result<void, AllocError> {
+    header(out, kind, (items.length / per) as u64)?;
+    for (item in items) {
+        Resp.encode(item, out)?;
+    }
+    return Ok();
+}
+
+/// A command and its arguments, written as RESP sends them: an array of bulk strings.
+///
+/// ```ceesafe
+/// var cmd = RedisCommand.create("ZADD")?;
+/// cmd.arg("queue:delayed")?;
+/// cmd.float(1700000000.5)?;
+/// cmd.arg("job-1")?;
+/// let added = await connection.command(cmd)?;
+/// ```
+///
+/// Every argument is binary-safe; numbers are sent in decimal, as Redis reads them.
+public struct RedisCommand {
+    /// The arguments, each as `$length\r\nbytes\r\n`.
+    private encoded: Vector<u8>;
+    private count: usize;
+    /// Where the first argument's bytes are, and how long they are: the command's name.
+    private nameAt: usize;
+    private nameLength: usize;
+    private secondAt: usize;
+    private secondLength: usize;
+
+    /// A command named `name` (`GET`, `CLIENT`, …), with no arguments yet.
+    public fn create(name: StringView) -> Result<RedisCommand, RedisError> {
+        var cmd = RedisCommand {
+            encoded: Vector<u8>.create(),
+            count: 0,
+            nameAt: 0,
+            nameLength: 0,
+            secondAt: 0,
+            secondLength: 0,
+        };
+        cmd.bytes(name.bytes())?;
+        return Ok(cmd);
+    }
+
+    /// A command made of `parts`, the name first: `RedisCommand.of(["CLIENT", "SETNAME", "worker"][..])`.
+    public fn of(parts: Slice<StringView>) -> Result<RedisCommand, RedisError> {
+        var cmd = RedisCommand {
+            encoded: Vector<u8>.create(),
+            count: 0,
+            nameAt: 0,
+            nameLength: 0,
+            secondAt: 0,
+            secondLength: 0,
+        };
+        for (p in parts) {
+            cmd.bytes(p.bytes())?;
+        }
+        return Ok(cmd);
+    }
+
+    /// Adds a text argument.
+    public fn arg(borrow mut this, text: StringView) -> Result<void, RedisError> => this.bytes(text.bytes());
+
+    /// Adds each of `texts` as an argument.
+    public fn args(borrow mut this, texts: Slice<StringView>) -> Result<void, RedisError> {
+        for (t in texts) {
+            this.bytes(t.bytes())?;
+        }
+        return Ok();
+    }
+
+    /// Adds a binary argument.
+    public fn bytes(borrow mut this, value: Slice<u8>) -> Result<void, RedisError> {
+        allocated(blob(mut this.encoded, '$', value))?;
+        if (this.count == 0) {
+            this.nameLength = value.length;
+            this.nameAt = this.encoded.length - 2 - value.length;
+        } else if (this.count == 1) {
+            this.secondLength = value.length;
+            this.secondAt = this.encoded.length - 2 - value.length;
+        }
+        this.count += 1;
+        return Ok();
+    }
+
+    /// Adds a signed integer argument, in decimal.
+    public fn int(borrow mut this, n: i64) -> Result<void, RedisError> {
+        var digits = [0u8; 24];
+        let used = decimal(mut digits, n);
+        return this.bytes(digits[24 - used..]);
+    }
+
+    /// Adds an unsigned integer argument, in decimal.
+    public fn uint(borrow mut this, n: u64) -> Result<void, RedisError> {
+        var text = Vector<u8>.create();
+        allocated(text.add().number(n).done())?;
+        return this.bytes(text.view());
+    }
+
+    /// Adds a double argument: the shortest decimal that reads back as `d`, or `inf` and `-inf`.
+    public fn float(borrow mut this, d: f64) -> Result<void, RedisError> {
+        var text = String.create();
+        allocated(formatDouble(mut text, d))?;
+        return this.bytes(text.view().bytes());
+    }
+
+    /// The number of parts, the name included.
+    public fn length(borrow this) -> usize => this.count;
+
+    /// The command's name, as given.
+    public fn name(borrow this) -> Slice<u8> => this.encoded[this.nameAt..this.nameAt + this.nameLength];
+
+    /// The first argument after the name (a subcommand, a key), or empty.
+    fn second(borrow this) -> Slice<u8> => this.encoded[this.secondAt..this.secondAt + this.secondLength];
+
+    /// Whether the first argument after the name is `upper`, in any case.
+    fn secondIs(borrow this, upper: StringView) -> bool => this.count > 1 && sameUpper(this.second(), upper);
+
+    /// Whether the name is `upper`, in any case.
+    fn named(borrow this, upper: StringView) -> bool => sameUpper(this.name(), upper);
+
+    /// Appends the command in RESP to `out`.
+    public fn encodeInto(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        header(out, '*', this.count as u64)?;
+        return out.extend(this.encoded.view());
+    }
+}
+
+/// Whether `n` is `upper` in any case.
+fn sameUpper(n: Slice<u8>, upper: StringView) -> bool {
+    if (n.length != upper.length) {
+        return false;
+    }
+    for (i in 0..n.length) {
+        var c = n[i];
+        if (c >= 'a' && c <= 'z') {
+            c = c - 32;
+        }
+        if (c != upper[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Commands sent together, in one write, with their replies read together: `RedisConnection.pipeline` and
+/// `transaction`.
+public struct RedisPipeline {
+    private encoded: Vector<u8>;
+    private count: usize;
+    /// Whether a command changes the session (`SELECT`, `MULTI`, `CLIENT TRACKING`, …): a pool does not reuse a
+    /// connection that ran it in a pipeline.
+    private stateful: bool;
+
+    public fn create() -> RedisPipeline => RedisPipeline { encoded: Vector<u8>.create(), count: 0, stateful: false };
+
+    /// Adds a command.
+    public fn add(borrow mut this, cmd: borrow RedisCommand) -> Result<void, RedisError> {
+        allocated(cmd.encodeInto(mut this.encoded))?;
+        this.count += 1;
+        if (changesSession(cmd)) {
+            this.stateful = true;
+        }
+        return Ok();
+    }
+
+    /// Adds the command made of `parts`, the name first.
+    public fn addParts(borrow mut this, parts: Slice<StringView>) -> Result<void, RedisError> {
+        let cmd = RedisCommand.of(parts)?;
+        return this.add(cmd);
+    }
+
+    /// The number of commands.
+    public fn length(borrow this) -> usize => this.count;
+
+    /// Removes every command, keeping the memory.
+    public fn clear(borrow mut this) {
+        this.encoded.clear();
+        this.count = 0;
+        this.stateful = false;
+    }
+
+    fn bytes(borrow this) -> Slice<u8> => this.encoded.view();
+
+    fn changesState(borrow this) -> bool => this.stateful;
+}
+
+/// Whether `cmd` changes the connection's session beyond the keyspace, so that a pool should not hand the connection
+/// to another task after it: transactions, `SELECT`, subscriptions, `CLIENT` subcommands other than those that only
+/// read, `HELLO`, `AUTH`, `RESET`, `MONITOR`, `READONLY`, `READWRITE`.
+fn changesSession(cmd: borrow RedisCommand) -> bool {
+    if (cmd.named("CLIENT")) {
+        return !(cmd.secondIs("ID") || cmd.secondIs("GETNAME") || cmd.secondIs("INFO") || cmd.secondIs("LIST") ||
+            cmd.secondIs("TRACKINGINFO") || cmd.secondIs("GETREDIR") || cmd.secondIs("HELP"));
+    }
+    return cmd.named("MULTI") || cmd.named("EXEC") || cmd.named("DISCARD") || cmd.named("WATCH") ||
+        cmd.named("UNWATCH") || cmd.named("SELECT") || cmd.named("SUBSCRIBE") || cmd.named("PSUBSCRIBE") ||
+        cmd.named("SSUBSCRIBE") || cmd.named("MONITOR") || cmd.named("HELLO") || cmd.named("AUTH") ||
+        cmd.named("RESET") || cmd.named("READONLY") || cmd.named("READWRITE");
+}
+
+/// The command's first argument as a database index, if it is one.
+fn databaseArgument(cmd: borrow RedisCommand) -> u32? {
+    let digits = cmd.second();
+    if (digits.length == 0 || digits.length > 9 || cmd.length() != 2) {
+        return null;
+    }
+    var n: u32 = 0;
+    for (c in digits) {
+        if (c < '0' || c > '9') {
+            return null;
+        }
+        n = n * 10 + (c - '0') as u32;
+    }
+    return n;
+}

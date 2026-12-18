@@ -1,0 +1,60 @@
+// Live tests: publish and subscribe, over RESP2 and RESP3.
+
+async fn pubsubScenario(config: borrow RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var subscriber = await RedisSubscriber.connect(config)?;
+    var publisher = await RedisConnection.connect(config)?;
+    await subscriber.subscribe(["news", "sport"][..])?;
+    await subscriber.psubscribe(["n*"][..])?;
+    expect.that(subscriber.channelCount() == 2 && subscriber.patternCount() == 1, "subscribed");
+    expect.that(await publisher.publish("news", "hello")? == 2, "two receivers: the channel and the pattern");
+    var message = RedisMessage.create();
+    await subscriber.next(mut message)?;
+    expect.that(!message.matched && message.channel.view() == "news", "channel message");
+    expect.that(message.text() == Some("hello"), "payload");
+    await subscriber.next(mut message)?;
+    expect.that(message.matched && message.pattern.view() == "n*" && message.channel.view() == "news", "pattern message");
+    // A wait that times out leaves the subscriber usable.
+    let waited: Result<void, RedisError> = await Async.timeout(
+        100,
+        RedisError.Timeout,
+        async () => await subscriber.next(mut message),
+    );
+    expect.fails(waited, "Timeout", "nothing to receive");
+    expect.that(subscriber.connection().isReady(), "still ready");
+    let _ = await publisher.publish("sport", "goal")?;
+    await subscriber.next(mut message)?;
+    expect.that(message.channel.view() == "sport" && message.text() == Some("goal"), "after the timeout");
+    // A message published while a subscribe waits for its confirmation is kept.
+    let _ = await publisher.publish("news", "early")?;
+    await subscriber.subscribe(["weather"][..])?;
+    await subscriber.next(mut message)?;
+    expect.that(message.text() == Some("early"), "kept while subscribing");
+    await subscriber.next(mut message)?;
+    expect.that(message.text() == Some("early") && message.matched, "kept, by pattern");
+    // Binary payloads.
+    var binary = RedisCommand.create("PUBLISH")?;
+    binary.arg("weather")?;
+    binary.bytes([0u8, 255u8, 10u8][..])?;
+    let _ = await publisher.command(binary)?;
+    await subscriber.next(mut message)?;
+    expect.that(message.payload.view() == [0u8, 255u8, 10u8][..] && message.text().isNull(), "binary payload");
+    await subscriber.unsubscribe(["news"][..])?;
+    expect.that(subscriber.channelCount() == 2, "two channels left");
+    await subscriber.unsubscribe([][..])?;
+    await subscriber.punsubscribe([][..])?;
+    expect.that(subscriber.channelCount() == 0 && subscriber.patternCount() == 0, "none left");
+    expect.that(await publisher.publish("news", "nobody")? == 0, "nobody listens");
+    return Ok();
+}
+
+@test
+fn publishesAndSubscribes() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    for (resp in 2..4) {
+        var config = server.config(if (resp == 2) "?protocol=2" else "?protocol=3");
+        var expect = Expect.create();
+        let outcome = Async.run(pubsubScenario(config, mut expect));
+        expect.result(outcome)?;
+    }
+    return Ok();
+}

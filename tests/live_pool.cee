@@ -1,0 +1,287 @@
+// Live tests: timeouts, lost connections and the pool.
+
+// ── Timeouts and lost connections ───────────────────────────────────────────────────────────────────────────────
+
+async fn clientId(c: borrow mut RedisConnection) -> Result<i64, RedisError> {
+    let reply = await c.run(["CLIENT", "ID"][..])?;
+    return Ok(reply.integer() ?? -1);
+}
+
+async fn timeoutScenario(config: borrow RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    // A command timeout: the reply would come later, so the connection is out of step.
+    var c = await RedisConnection.connect(config)?;
+    let block = RedisCommand.of(["BLPOP", "nothing", "0"][..])?;
+    expect.fails(await c.commandWithin(block, 200), "Timeout", "command timeout");
+    expect.that(!c.isReady() && !c.isReusable(), "not ready after a timeout");
+    expect.fails(await c.ping(), "Broken", "broken after a timeout");
+    // The connection's own timeout.
+    var d = await RedisConnection.connect(config)?;
+    d.setCommandTimeout(150);
+    expect.fails(await d.command(block), "Timeout", "configured timeout");
+    // A cancelled command.
+    var e = await RedisConnection.connect(config)?;
+    let cancelled: Result<RedisValue, RedisError> = await Async.timeout(
+        100,
+        RedisError.Timeout,
+        async () => await e.command(block),
+    );
+    expect.fails(cancelled, "Timeout", "cancelled");
+    expect.that(!e.isReady(), "not ready after a cancel");
+    expect.fails(await e.ping(), "Broken", "broken after a cancel");
+    // Killed by the server.
+    var victim = await RedisConnection.connect(config)?;
+    let id = await clientId(mut victim)?;
+    var killer = await RedisConnection.connect(config)?;
+    var kill = RedisCommand.of(["CLIENT", "KILL", "ID"][..])?;
+    kill.int(id)?;
+    let _ = await killer.command(kill)?;
+    let lost = await victim.ping();
+    expect.that(lost is Err(RedisError.Closed) || lost is Err(RedisError.Io(_)), "killed connection fails");
+    expect.that(!victim.isReady(), "killed connection not ready");
+    return Ok();
+}
+
+@test
+fn timesOut() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(timeoutScenario(server.config(""), mut expect));
+    return expect.result(outcome);
+}
+
+async fn connectTimeoutScenario(silent: u16, closed: u16, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var config = RedisConfig.create("127.0.0.1", silent)?;
+    config.connectTimeout(300);
+    let start = Clock.unixMillis();
+    expect.fails(await RedisConnection.connect(config), "Timeout", "a server that never answers");
+    let took = Clock.unixMillis() - start;
+    expect.that(took >= 250 && took < 3000, "within the connect timeout");
+    let refused = RedisConfig.create("127.0.0.1", closed)?;
+    expect.fails(await RedisConnection.connect(refused), "Io", "nothing listening");
+    expect.fails(await RedisConnection.connect(RedisConfig.create("no-such-host.invalid", 6379)?), "Io", "no such host");
+    return Ok();
+}
+
+@test
+fn connectTimesOut() -> Result<void, TestFailure> {
+    // A listener that accepts (the kernel completes the handshake) but never answers HELLO.
+    let silent = TcpListener.bind("127.0.0.1", 0)!;
+    let port = silent.port()!;
+    let closed = freePort();
+    var expect = Expect.create();
+    let outcome = Async.run(connectTimeoutScenario(port, closed, mut expect));
+    return expect.result(outcome);
+}
+
+// ── The pool ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+async fn leaseId(pool: borrow RedisPool) -> Result<i64, RedisError> {
+    var lease = await pool.acquire()?;
+    return await clientId(lease.connection());
+}
+
+async fn reuseScenario(config: RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    let pool = RedisPool.create(config, 2)?;
+    let first = await leaseId(pool)?;
+    expect.that(await leaseId(pool)? == first, "reused");
+    // An error reply does not stop reuse.
+    {
+        var lease = await pool.acquire()?;
+        await lease.connection().set("text", "x")?;
+        expect.fails(await lease.connection().rpush("text", ["y"][..]), "Server:WRONGTYPE", "error reply");
+    }
+    expect.that(await leaseId(pool)? == first, "reused after an error reply");
+    // A transaction left open is not reused.
+    var id = first;
+    {
+        var lease = await pool.acquire()?;
+        let _ = await lease.connection().run(["MULTI"][..])?;
+    }
+    let afterMulti = await leaseId(pool)?;
+    expect.that(afterMulti != id, "open MULTI dropped");
+    id = afterMulti;
+    // Nor one on another database (until it selects its own again).
+    {
+        var lease = await pool.acquire()?;
+        await lease.connection().select(5)?;
+    }
+    let afterSelect = await leaseId(pool)?;
+    expect.that(afterSelect != id, "other database dropped");
+    id = afterSelect;
+    {
+        var lease = await pool.acquire()?;
+        await lease.connection().select(5)?;
+        await lease.connection().select(0)?;
+    }
+    expect.that(await leaseId(pool)? == id, "back on its database: reused");
+    // Nor one discarded, nor one broken by a timeout.
+    {
+        var lease = await pool.acquire()?;
+        lease.discard();
+    }
+    let afterDiscard = await leaseId(pool)?;
+    expect.that(afterDiscard != id, "discarded");
+    id = afterDiscard;
+    {
+        var lease = await pool.acquire()?;
+        let block = RedisCommand.of(["BLPOP", "nothing", "0"][..])?;
+        expect.fails(await lease.connection().commandWithin(block, 100), "Timeout", "timeout on a lease");
+    }
+    expect.that(await leaseId(pool)? != id, "broken connection dropped");
+    // The pool's own command.
+    let pong = await pool.command(RedisCommand.create("PING")?)?;
+    expect.that(pong.isStatus("PONG"), "pool command");
+    return Ok();
+}
+
+@test
+fn poolReusesConnections() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(reuseScenario(server.config(""), mut expect));
+    return expect.result(outcome);
+}
+
+@noncopy
+struct PoolLoad {
+    inUse: AtomicUSize;
+    peak: AtomicUSize;
+    done: AtomicUSize;
+}
+
+async fn poolWorker(pool: borrow RedisPool, load: borrow PoolLoad, worker: usize) -> Result<void, RedisError> {
+    for (i in 0..5) {
+        var lease = await pool.acquire()?;
+        let now = load.inUse.fetchAdd(1) + 1;
+        loop {
+            let peak = load.peak.load();
+            if (now <= peak) {
+                break;
+            }
+            match (load.peak.compareExchange(peak, now)) {
+                Ok(_) => { break; }
+                Err(_) => {}
+            }
+        }
+        var key = String.create();
+        key.format("worker:{}", worker)!;
+        let _ = await lease.connection().incr(key.view())?;
+        let _ = await Timer.sleep(5);
+        load.inUse.fetchSub(1);
+        load.done.fetchAdd(1);
+    }
+    return Ok();
+}
+
+async fn loadScenario(config: RedisConfig, load: borrow PoolLoad, expect: borrow mut Expect) -> Result<void, RedisError> {
+    let pool = RedisPool.create(config, 3)?;
+    await Async.scope(RedisError.OutOfMemory, (s) => {
+        for (k in 0..12) {
+            s.spawnSend(async () => await poolWorker(pool, load, k));
+        }
+    })?;
+    var lease = await pool.acquire()?;
+    let list = await lease.connection().run(["CLIENT", "LIST"][..])?;
+    let text = list.text() ?? "";
+    var named: usize = 0;
+    for (line in text.split("\n")) {
+        if (line.contains("name=pool-test")) {
+            named += 1;
+        }
+    }
+    expect.that(named >= 1 && named <= 3, "at most 3 connections opened");
+    var total: i64 = 0;
+    for (k in 0..12) {
+        var key = String.create();
+        key.format("worker:{}", k)!;
+        let n = await lease.connection().get(key.view())?;
+        total += (n ?? String.create()).view().parseInt<i64>() ?? 0;
+    }
+    expect.that(total == 60, "every increment ran");
+    return Ok();
+}
+
+@test
+fn poolSharesAcrossWorkers() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    let load = PoolLoad { inUse: AtomicUSize.create(0), peak: AtomicUSize.create(0), done: AtomicUSize.create(0) };
+    var expect = Expect.create();
+    let outcome = Async.runWorkers(4, loadScenario(server.config("?client_name=pool-test"), load, mut expect));
+    expect.result(outcome)?;
+    Check.isTrue(load.peak.load() <= 3, "at most 3 leases at once")?;
+    return Check.isTrue(load.done.load() == 60, "all done");
+}
+
+async fn cancelledAcquireScenario(config: RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    let pool = RedisPool.create(config, 1)?;
+    for (round in 0..3) {
+        let first: Result<i64, RedisError> = await Async.timeout(0, RedisError.Timeout, async () => await leaseId(pool));
+        match (first) {
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        let second: Result<i64, RedisError> = await Async.timeout(5000, RedisError.Timeout, async () => await leaseId(pool));
+        expect.that(second is Ok(_), "a cancelled acquire gives its slot back");
+    }
+    return Ok();
+}
+
+@test
+fn poolSurvivesCancelledAcquire() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(cancelledAcquireScenario(server.config(""), mut expect));
+    return expect.result(outcome);
+}
+
+async fn pingThroughPool(pool: borrow RedisPool) -> Result<void, RedisError> {
+    var lease = await pool.acquire()?;
+    await lease.connection().ping()?;
+    return Ok();
+}
+
+@test
+fn poolRecoversFromARestart() -> Result<void, TestFailure> {
+    var server = RedisServer.start([][..]) ?? { return Ok(); };
+    // With the idle check: a connection idle longer than 1 ms is checked with PING when taken, and replaced.
+    var checked = RedisPool.create(server.config(""), 2)!;
+    checked.idleLimit(1);
+    // Without it, the first use after the restart fails and drops the connection; the next opens another.
+    var unchecked = RedisPool.create(server.config(""), 2)!;
+    unchecked.idleLimit(0);
+    match (Async.run(pingThroughPool(checked))) {
+        Ok() => {}
+        Err(e) => { return Check.fail(errorName(e).view()); }
+    }
+    match (Async.run(pingThroughPool(unchecked))) {
+        Ok() => {}
+        Err(e) => { return Check.fail(errorName(e).view()); }
+    }
+    server.restart();
+    Thread.sleep(5);
+    match (Async.run(pingThroughPool(checked))) {
+        Ok() => {}
+        Err(e) => { return Check.fail(errorName(e).view()); }
+    }
+    match (Async.run(pingThroughPool(unchecked))) {
+        Ok() => { return Check.fail("a stale connection should fail once"); }
+        Err(_) => {}
+    }
+    match (Async.run(pingThroughPool(unchecked))) {
+        Ok() => {}
+        Err(e) => { return Check.fail(errorName(e).view()); }
+    }
+    return Ok();
+}
+
+@test
+fn poolReportsConnectFailures() -> Result<void, TestFailure> {
+    let pool = RedisPool.create(RedisConfig.create("127.0.0.1", freePort())!, 1)!;
+    for (i in 0..3) {
+        match (Async.run(pingThroughPool(pool))) {
+            Ok() => { return Check.fail("nothing listens"); }
+            Err(e) => { Check.equalText(errorName(e).view(), "Io")?; }
+        }
+    }
+    return Ok();
+}

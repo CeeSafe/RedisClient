@@ -1,0 +1,625 @@
+import ceetls_tls.TlsStream;
+
+/// The socket under a connection.
+enum Transport {
+    Plain(AsyncTcpStream),
+    Secure(TlsStream),
+    Local(AsyncUnixStream),
+}
+
+/// The input buffer's starting size, and the least room a read is given.
+const READ_CHUNK: usize = 16 * 1024;
+
+/// One session with a Redis server.
+///
+/// - **Commands** are `RedisCommand`s: `command` gives the reply as a `RedisValue`, with an error reply as
+///   `RedisError.Server` (its message in `lastError()`); `raw` gives error replies as values. The typed helpers
+///   (`get`, `set`, `incrBy`, `zadd`, …) build the command and read the reply's type.
+/// - **One exchange at a time.** Every operation takes `borrow mut this`. If one is cancelled, times out or fails
+///   partway, the rest of the server's reply is unread, so the connection reports `Broken` from then on and should be
+///   dropped. An error reply is an answer, not a failure: the connection stays usable.
+/// - **RESP3** is spoken when the server has it (`HELLO 3`), RESP2 otherwise; replies read the same either way
+///   through `RedisValue`'s accessors. Out-of-band pushes that arrive between replies (RESP3 `>`, such as client-side
+///   caching invalidations) are queued for `takePush`.
+/// - **Pub/sub** needs a connection of its own: `RedisSubscriber`.
+public struct RedisConnection {
+    private transport: Transport;
+    /// Received bytes; `[inStart, inEnd)` is not consumed yet.
+    private input: Vector<u8>;
+    private inStart: usize;
+    private inEnd: usize;
+    /// Commands being written, sent together.
+    private output: Vector<u8>;
+    /// An exchange started and has not finished.
+    private busy: bool;
+    /// 2 or 3.
+    private version: u8;
+    private commandMillis: u64;
+    /// The last error reply's message.
+    private message: Vector<u8>;
+    private pushes: Vector<RedisValue>;
+    /// Session state a pool must not hand on: an open `MULTI`, keys under `WATCH`, and commands that change the
+    /// session in ways this client does not follow (`SUBSCRIBE`, `MONITOR`, `CLIENT TRACKING`, `HELLO`, `AUTH`,
+    /// `RESET`, …).
+    private multi: bool;
+    private watching: bool;
+    private tainted: bool;
+    private db: u32;
+    private homeDb: u32;
+
+    /// Connects, starts TLS when `config` says so, and authenticates (`HELLO 3` with `AUTH` and `SETNAME`, or
+    /// `AUTH`, `CLIENT SETNAME` for RESP2), then selects the database. Every address the host resolves to is tried
+    /// in order. The whole is bounded by `config`'s connect timeout.
+    public async fn connect(config: borrow RedisConfig) -> Result<RedisConnection, RedisError> {
+        let ms = config.connectMillisecond();
+        if (ms == 0) {
+            return await RedisConnection.open(config);
+        }
+        return await Async.timeout(ms, RedisError.Timeout, async () => await RedisConnection.open(config));
+    }
+
+    async fn open(config: borrow RedisConfig) -> Result<RedisConnection, RedisError> {
+        if (config.socket().length > 0) {
+            if (config.isTls()) {
+                return Err(RedisError.Config); // TLS is not offered over a Unix socket
+            }
+            let stream = match (await AsyncUnixStream.connect(config.socket())) {
+                Ok(s) => s,
+                Err(e) => { return Err(RedisError.Io(e)); }
+            };
+            var connection = RedisConnection.over(Transport.Local(stream), config)?;
+            await connection.handshake(config)?;
+            return Ok(connection);
+        }
+        let addresses = match (await AsyncDns.resolve(config.host(), config.port())) {
+            Ok(a) => a,
+            Err(e) => { return Err(RedisError.Io(e)); }
+        };
+        var failure = RedisError.Closed;
+        for (address in addresses.view()) {
+            match (await AsyncTcpStream.connectTo(address)) {
+                Ok(tcp) => {
+                    var connection = await RedisConnection.start(tcp, config)?;
+                    await connection.handshake(config)?;
+                    return Ok(connection);
+                }
+                Err(e) => { failure = RedisError.Io(e); }
+            }
+        }
+        return Err(failure);
+    }
+
+    /// Starts TLS on a connected socket when `config` has it, and makes the connection value.
+    async fn start(tcp: AsyncTcpStream, config: borrow RedisConfig) -> Result<RedisConnection, RedisError> {
+        match (tcp.setNoDelay(true)) {
+            Ok() => {}
+            Err(_) => {}
+        }
+        match (config.tls()) {
+            Some(tlsConfig) => {
+                match (await TlsStream.connect(tcp, tlsConfig, config.serverName())) {
+                    Ok(session) => { return RedisConnection.over(Transport.Secure(session), config); }
+                    Err(e) => { return Err(RedisError.Tls(e)); }
+                }
+            }
+            null => { return RedisConnection.over(Transport.Plain(tcp), config); }
+        }
+    }
+
+    fn over(transport: Transport, config: borrow RedisConfig) -> Result<RedisConnection, RedisError> {
+        var input = Vector<u8>.create();
+        allocated(input.resize(READ_CHUNK, 0))?;
+        return Ok(RedisConnection {
+            transport: transport,
+            input: input,
+            inStart: 0,
+            inEnd: 0,
+            output: Vector<u8>.create(),
+            busy: false,
+            version: 2,
+            commandMillis: config.commandMillisecond(),
+            message: Vector<u8>.create(),
+            pushes: Vector<RedisValue>.create(),
+            multi: false,
+            watching: false,
+            tainted: false,
+            db: 0,
+            homeDb: config.databaseNumber(),
+        });
+    }
+
+    /// `HELLO`, or `AUTH` and `CLIENT SETNAME`; then `SELECT`.
+    async fn handshake(borrow mut this, config: borrow RedisConfig) -> Result<void, RedisError> {
+        var greeted = false;
+        let protocol = config.protocolVersion();
+        if (!(protocol is RedisProtocol.Resp2)) {
+            var hello = RedisCommand.create("HELLO")?;
+            hello.arg("3")?;
+            if (config.hasCredentials()) {
+                hello.arg("AUTH")?;
+                hello.arg(if (config.user().length > 0) config.user() else "default")?;
+                hello.arg(config.passwordText())?;
+            }
+            if (config.connectionName().length > 0) {
+                hello.arg("SETNAME")?;
+                hello.arg(config.connectionName())?;
+            }
+            let reply = await this.raw(hello)?;
+            if (reply.isError()) {
+                let message = reply.intoBytes()!;
+                let kind = RedisErrors.kindOf(message.view());
+                this.message = message;
+                if (kind is ServerErrorKind.WrongPass ||
+                    kind is ServerErrorKind.NoAuth || kind is ServerErrorKind.NoPerm) {
+                    return Err(RedisError.Auth(kind));
+                }
+                if (protocol is RedisProtocol.Resp3) {
+                    return Err(RedisError.Server(kind));
+                }
+                // An older server (no HELLO, or no RESP3): RESP2, with AUTH and SETNAME of their own.
+            } else {
+                this.version = 3;
+                greeted = true;
+            }
+        }
+        if (!greeted) {
+            if (config.hasCredentials()) {
+                var auth = RedisCommand.create("AUTH")?;
+                if (config.user().length > 0) {
+                    auth.arg(config.user())?;
+                }
+                auth.arg(config.passwordText())?;
+                let reply = await this.raw(auth)?;
+                if (reply.isError()) {
+                    let message = reply.intoBytes()!;
+                    let kind = RedisErrors.kindOf(message.view());
+                    this.message = message;
+                    return Err(RedisError.Auth(kind));
+                }
+            }
+            if (config.connectionName().length > 0) {
+                var name = RedisCommand.of(["CLIENT", "SETNAME"][..])?;
+                name.arg(config.connectionName())?;
+                await this.command(name)?;
+            }
+        }
+        if (config.databaseNumber() != 0) {
+            var select = RedisCommand.create("SELECT")?;
+            select.uint(config.databaseNumber() as u64)?;
+            match (await this.command(select)) {
+                Ok(_) => {}
+                Err(RedisError.Server(ServerErrorKind.NoPerm)) => {
+                    return Err(RedisError.Auth(ServerErrorKind.NoPerm));
+                }
+                Err(e) => { return Err(e); }
+            }
+            this.db = config.databaseNumber();
+        }
+        this.tainted = false;
+        return Ok();
+    }
+
+    // ---- Sending and receiving ----
+
+    /// Begins an exchange: fails if an earlier one was left unfinished.
+    fn claim(borrow mut this) -> Result<void, RedisError> {
+        if (this.busy) {
+            return Err(RedisError.Broken);
+        }
+        this.busy = true;
+        this.output.clear();
+        return Ok();
+    }
+
+    /// Sends everything in the output.
+    async fn flush(borrow mut this) -> Result<void, RedisError> {
+        let out = this.output.view();
+        match (borrow mut this.transport) {
+            Transport.Plain(s) => {
+                match (await s.write(out)) {
+                    Ok() => {}
+                    Err(e) => { return Err(RedisError.Io(e)); }
+                }
+            }
+            Transport.Secure(s) => {
+                match (await s.write(out)) {
+                    Ok() => {}
+                    Err(e) => { return Err(RedisError.Tls(e)); }
+                }
+            }
+            Transport.Local(s) => {
+                match (await s.write(out)) {
+                    Ok() => {}
+                    Err(e) => { return Err(RedisError.Io(e)); }
+                }
+            }
+        }
+        this.output.clear();
+        return Ok();
+    }
+
+    /// Reads more bytes from the socket, making room first.
+    async fn fill(borrow mut this) -> Result<void, RedisError> {
+        if (this.inEnd == this.input.length) {
+            let unread = this.inEnd - this.inStart;
+            if (this.inStart > 0) {
+                // Move the unread bytes to the front.
+                let w = this.input.viewMut();
+                for (i in 0..unread) {
+                    w[i] = w[this.inStart + i];
+                }
+                this.inStart = 0;
+                this.inEnd = unread;
+            }
+            if (this.input.length - this.inEnd < READ_CHUNK) {
+                allocated(this.input.resize(this.input.length * 2, 0))?;
+            }
+        }
+        let room = this.input.viewMut();
+        var n: usize = 0;
+        match (borrow mut this.transport) {
+            Transport.Plain(s) => {
+                match (await s.read(mut room[this.inEnd..])) {
+                    Ok(got) => { n = got; }
+                    Err(e) => { return Err(RedisError.Io(e)); }
+                }
+            }
+            Transport.Secure(s) => {
+                match (await s.read(mut room[this.inEnd..])) {
+                    Ok(got) => { n = got; }
+                    Err(e) => { return Err(RedisError.Tls(e)); }
+                }
+            }
+            Transport.Local(s) => {
+                match (await s.read(mut room[this.inEnd..])) {
+                    Ok(got) => { n = got; }
+                    Err(e) => { return Err(RedisError.Io(e)); }
+                }
+            }
+        }
+        if (n == 0) {
+            return Err(RedisError.Closed);
+        }
+        this.inEnd += n;
+        return Ok();
+    }
+
+    /// Reads the next value, pushes included.
+    async fn readValue(borrow mut this) -> Result<RedisValue, RedisError> {
+        loop {
+            if (this.inStart < this.inEnd) {
+                let unread = this.input[this.inStart..this.inEnd];
+                match (Resp.measure(unread)?) {
+                    Some(length) => {
+                        let (value, used) = Resp.decode(unread[0..length])?;
+                        this.inStart += used;
+                        if (this.inStart == this.inEnd) {
+                            this.inStart = 0;
+                            this.inEnd = 0;
+                        }
+                        return Ok(value);
+                    }
+                    null => {}
+                }
+            }
+            await this.fill()?;
+        }
+    }
+
+    /// Reads the next reply, queueing the pushes that come before it.
+    async fn readReply(borrow mut this) -> Result<RedisValue, RedisError> {
+        loop {
+            let value = await this.readValue()?;
+            if (value is RedisValue.Push(_)) {
+                allocated(this.pushes.push(value))?;
+                continue;
+            }
+            return Ok(value);
+        }
+    }
+
+    async fn transferOne(borrow mut this) -> Result<RedisValue, RedisError> {
+        await this.flush()?;
+        return await this.readReply();
+    }
+
+    async fn transferMany(
+        borrow mut this,
+        count: usize,
+        into: borrow mut Vector<RedisValue>,
+    ) -> Result<void, RedisError> {
+        await this.flush()?;
+        for (i in 0..count) {
+            let reply = await this.readReply()?;
+            allocated(into.push(reply))?;
+        }
+        return Ok();
+    }
+
+    /// Sends the output and reads one reply, within `ms` (0: no limit). The exchange ends only when the reply was
+    /// read whole; otherwise the connection stays busy, that is `Broken`.
+    async fn exchangeOne(borrow mut this, ms: u64) -> Result<RedisValue, RedisError> {
+        var reply = RedisValue.Null;
+        if (ms == 0) {
+            reply = await this.transferOne()?;
+        } else {
+            reply = await Async.timeout(ms, RedisError.Timeout, async () => await this.transferOne())?;
+        }
+        this.busy = false;
+        return Ok(reply);
+    }
+
+    /// As `exchangeOne`, reading `count` replies into `into`.
+    async fn exchangeMany(
+        borrow mut this,
+        ms: u64,
+        count: usize,
+        into: borrow mut Vector<RedisValue>,
+    ) -> Result<void, RedisError> {
+        if (ms == 0) {
+            await this.transferMany(count, into)?;
+        } else {
+            await Async.timeout(ms, RedisError.Timeout, async () => await this.transferMany(count, into))?;
+        }
+        this.busy = false;
+        return Ok();
+    }
+
+    /// Notes what a command that succeeded did to the session.
+    fn track(borrow mut this, cmd: borrow RedisCommand) {
+        if (!changesSession(cmd)) {
+            return;
+        }
+        if (cmd.named("EXEC") || cmd.named("DISCARD")) {
+            this.multi = false;
+            this.watching = false;
+        } else if (this.multi) {
+            // Queued, not run: what it will do once `EXEC` runs it is not followed.
+            this.tainted = true;
+        } else if (cmd.named("MULTI")) {
+            this.multi = true;
+        } else if (cmd.named("WATCH")) {
+            this.watching = true;
+        } else if (cmd.named("UNWATCH")) {
+            this.watching = false;
+        } else if (cmd.named("SELECT")) {
+            match (databaseArgument(cmd)) {
+                Some(n) => { this.db = n; }
+                null => { this.tainted = true; }
+            }
+        } else {
+            this.tainted = true;
+        }
+    }
+
+    /// Keeps an error reply's message and gives its error; other replies pass through.
+    fn checked(borrow mut this, reply: RedisValue) -> Result<RedisValue, RedisError> {
+        if (reply.isError()) {
+            let message = reply.intoBytes()!;
+            let kind = RedisErrors.kindOf(message.view());
+            this.message = message;
+            return Err(RedisError.Server(kind));
+        }
+        return Ok(reply);
+    }
+
+    // ---- Commands ----
+
+    /// Runs `cmd` and gives its reply as it came, an error reply included (`RedisValue.Error`).
+    public async fn raw(borrow mut this, cmd: borrow RedisCommand) -> Result<RedisValue, RedisError> {
+        return await this.rawWithin(cmd, this.commandMillis);
+    }
+
+    /// As `raw`, with a timeout of `ms` milliseconds (0: none) for this command alone.
+    public async fn rawWithin(borrow mut this, cmd: borrow RedisCommand, ms: u64) -> Result<RedisValue, RedisError> {
+        this.claim()?;
+        allocated(cmd.encodeInto(mut this.output))?;
+        let reply = await this.exchangeOne(ms)?;
+        if (!reply.isError()) {
+            this.track(cmd);
+        }
+        return Ok(reply);
+    }
+
+    /// Runs `cmd` and gives its reply. An error reply is `Err(RedisError.Server(kind))`, with the message in
+    /// `lastError()`.
+    public async fn command(borrow mut this, cmd: borrow RedisCommand) -> Result<RedisValue, RedisError> {
+        let reply = await this.raw(cmd)?;
+        return this.checked(reply);
+    }
+
+    /// As `command`, with a timeout of `ms` milliseconds (0: none) for this command alone: for a blocking command
+    /// that waits longer than the connection's command timeout.
+    public async fn commandWithin(
+        borrow mut this,
+        cmd: borrow RedisCommand,
+        ms: u64,
+    ) -> Result<RedisValue, RedisError> {
+        let reply = await this.rawWithin(cmd, ms)?;
+        return this.checked(reply);
+    }
+
+    /// Runs the command made of `parts`, the name first: `await c.run(["CLIENT", "GETNAME"][..])?`.
+    public async fn run(borrow mut this, parts: Slice<StringView>) -> Result<RedisValue, RedisError> {
+        let cmd = RedisCommand.of(parts)?;
+        return await this.command(cmd);
+    }
+
+    /// Sends every command of `pipeline` in one write and reads their replies, in order. Error replies stay values
+    /// (`RedisValue.Error`), so one failed command does not hide the others' results. Redis may run other clients'
+    /// commands between them; `transaction` runs them together.
+    public async fn pipeline(
+        borrow mut this,
+        pipeline: borrow RedisPipeline,
+    ) -> Result<Vector<RedisValue>, RedisError> {
+        this.claim()?;
+        allocated(this.output.extend(pipeline.bytes()))?;
+        if (pipeline.changesState()) {
+            this.tainted = true;
+        }
+        var replies = Vector<RedisValue>.create();
+        await this.exchangeMany(this.commandMillis, pipeline.length(), mut replies)?;
+        return Ok(replies);
+    }
+
+    /// Runs the commands of `pipeline` as one transaction, `MULTI` … `EXEC`, in one round trip, and gives their
+    /// replies. Error replies of commands that ran stay values. A command refused while queuing (a syntax error, a
+    /// wrong number of arguments) makes the server run none: `Server(ExecAbort)`, with that command's error in
+    /// `lastError()`. A key under `WATCH` that changed: `TransactionAborted`.
+    public async fn transaction(
+        borrow mut this,
+        pipeline: borrow RedisPipeline,
+    ) -> Result<Vector<RedisValue>, RedisError> {
+        this.claim()?;
+        let multi = RedisCommand.create("MULTI")?;
+        let exec = RedisCommand.create("EXEC")?;
+        allocated(multi.encodeInto(mut this.output))?;
+        allocated(this.output.extend(pipeline.bytes()))?;
+        allocated(exec.encodeInto(mut this.output))?;
+        if (pipeline.changesState()) {
+            this.tainted = true;
+        }
+        var replies = Vector<RedisValue>.create();
+        await this.exchangeMany(this.commandMillis, pipeline.length() + 2, mut replies)?;
+        this.watching = false;
+        var refused = false;
+        var at: usize = 0;
+        for (r in replies.view()) {
+            if (r.isError() && at + 1 < replies.length && !refused) {
+                // MULTI itself refused (inside another MULTI), or a command refused while queuing.
+                this.message.clear();
+                allocated(this.message.extend(r.bytes()!))?;
+                refused = true;
+            }
+            at += 1;
+        }
+        let result = replies.pop()!;
+        if (result.isNull()) {
+            return Err(RedisError.TransactionAborted);
+        }
+        if (result.isError()) {
+            let message = result.intoBytes()!;
+            let kind = RedisErrors.kindOf(message.view());
+            if (!refused) {
+                this.message = message;
+            }
+            return Err(RedisError.Server(kind));
+        }
+        match (result.intoItems()) {
+            Some(items) => { return Ok(items); }
+            null => { return Err(RedisError.UnexpectedReply); }
+        }
+    }
+
+    // ---- State ----
+
+    /// The message of the last error reply, such as `WRONGTYPE Operation against a key holding the wrong kind of
+    /// value`, after an operation failed with `RedisError.Server` or `Auth`.
+    public fn lastError(borrow this) -> StringView => StringView.fromUtf8(this.message.view()) ?? "";
+
+    /// Whether the connection can take another operation: not broken by an abandoned or failed one.
+    public fn isReady(borrow this) -> bool => !this.busy;
+
+    /// Whether a pool may hand the connection to another task: ready, with no `MULTI` open, no key under `WATCH`,
+    /// the configured database selected, and no command run that changed the session in another way (`SUBSCRIBE`,
+    /// `CLIENT` subcommands other than those that only read, such as `CLIENT TRACKING`, `HELLO`, `AUTH`, …,
+    /// whether alone or in a pipeline).
+    public fn isReusable(borrow this) -> bool =>
+        !this.busy && !this.multi && !this.watching && !this.tainted && this.db == this.homeDb;
+
+    /// Whether a `MULTI` sent with `command` is open.
+    public fn inTransaction(borrow this) -> bool => this.multi;
+
+    /// The protocol version spoken: 2 or 3.
+    public fn protocol(borrow this) -> u8 => this.version;
+
+    /// The database selected.
+    public fn database(borrow this) -> u32 => this.db;
+
+    /// Whether the connection is encrypted.
+    public fn isTls(borrow this) -> bool {
+        match (this.transport) {
+            Transport.Secure(_) => { return true; }
+            _ => { return false; }
+        }
+    }
+
+    /// The command timeout in milliseconds (0: none), from the configuration until changed here.
+    public fn setCommandTimeout(borrow mut this, millis: u64) {
+        this.commandMillis = millis;
+    }
+
+    /// The oldest queued push (RESP3 `>` messages that arrived between replies), or `null`.
+    public fn takePush(borrow mut this) -> RedisValue? {
+        if (this.pushes.length == 0) {
+            return null;
+        }
+        return this.pushes.remove(0);
+    }
+
+    /// Selects database `index` (`SELECT`). A pool's connection that ends on another database than its
+    /// configuration's is not reused.
+    public async fn select(borrow mut this, index: u32) -> Result<void, RedisError> {
+        var cmd = RedisCommand.create("SELECT")?;
+        cmd.uint(index as u64)?;
+        let reply = await this.raw(cmd)?;
+        this.checked(reply)?;
+        return Ok();
+    }
+
+    /// Ends the session: TLS's close_notify, then the socket closes as the connection drops. Dropping the
+    /// connection without it is safe too.
+    public async fn close(borrow mut this) -> Result<void, RedisError> {
+        this.busy = true;
+        match (borrow mut this.transport) {
+            Transport.Plain(_) => {}
+            Transport.Local(_) => {}
+            Transport.Secure(s) => {
+                match (await s.shutdown()) {
+                    Ok() => {}
+                    Err(e) => { return Err(RedisError.Tls(e)); }
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// Reads the next value as it comes, pushes included, without sending anything: for `RedisSubscriber`. Bytes
+    /// are consumed only once a whole value has arrived, so cancelling the wait leaves the connection usable.
+    async fn receive(borrow mut this) -> Result<RedisValue, RedisError> {
+        if (this.busy) {
+            return Err(RedisError.Broken);
+        }
+        match (await this.readValue()) {
+            Ok(v) => { return Ok(v); }
+            Err(RedisError.Io(AsyncError.Cancelled)) => { return Err(RedisError.Io(AsyncError.Cancelled)); }
+            Err(e) => {
+                this.busy = true; // the stream may be out of step
+                return Err(e);
+            }
+        }
+    }
+
+    /// Sends `cmd` without reading a reply: for `RedisSubscriber`, whose replies come as messages.
+    async fn post(borrow mut this, cmd: borrow RedisCommand) -> Result<void, RedisError> {
+        this.claim()?;
+        allocated(cmd.encodeInto(mut this.output))?;
+        await this.flush()?;
+        this.busy = false;
+        return Ok();
+    }
+
+    /// Takes a queued push, or reads the next value: for `RedisSubscriber`.
+    async fn nextValue(borrow mut this) -> Result<RedisValue, RedisError> {
+        match (this.takePush()) {
+            Some(v) => { return Ok(v); }
+            null => { return await this.receive(); }
+        }
+    }
+
+    fn timeoutSetting(borrow this) -> u64 => this.commandMillis;
+
+    fn markSubscribed(borrow mut this) {
+        this.tainted = true;
+    }
+}

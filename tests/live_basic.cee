@@ -1,0 +1,414 @@
+// Live tests: connecting, authenticating, strings, counters and the collection commands, in RESP2 and RESP3.
+
+// ── Connecting ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+async fn connectScenario(server: borrow RedisServer, expect: borrow mut Expect) -> Result<void, RedisError> {
+    let protocols = [RedisProtocol.Resp3, RedisProtocol.Resp2, RedisProtocol.Auto];
+    let versions = [3u8, 2u8, 3u8];
+    for (i in 0..3) {
+        var config = server.config("/2?client_name=cee-test");
+        config.protocol(protocols[i]);
+        var c = await RedisConnection.connect(config)?;
+        expect.that(c.protocol() == versions[i], "protocol version");
+        expect.that(c.database() == 2, "database 2");
+        expect.that(c.isReusable(), "fresh connection reusable");
+        await c.ping()?;
+        let name = await c.run(["CLIENT", "GETNAME"][..])?;
+        expect.that(valueIs(name, "cee-test"), "client name");
+        expect.that(c.isReusable(), "CLIENT GETNAME keeps the connection reusable");
+        await c.set("where", "db2")?;
+        expect.that(await c.dbSize()? == 1, "one key in db 2");
+        await c.select(0)?;
+        expect.that(c.database() == 0, "selected 0");
+        expect.that(!c.isReusable(), "another database: not reusable");
+        expect.that((await c.get("where")?).isNull(), "db 0 has no key");
+        await c.select(2)?;
+        expect.that(c.isReusable(), "back on its database");
+        expect.that(isText(await c.get("where")?, "db2"), "db 2's key");
+        await c.flushDb()?;
+        let _ = await c.run(["CLIENT", "SETNAME", "other"][..])?;
+        expect.that(!c.isReusable(), "CLIENT SETNAME changes the session");
+        await c.close()?;
+    }
+    return Ok();
+}
+
+@test
+fn connectsInEitherProtocol() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(connectScenario(server, mut expect));
+    return expect.result(outcome);
+}
+
+/// A server whose `HELLO` is renamed away, as one older than Redis 6: `Auto` falls back to RESP2 with `AUTH`,
+/// `CLIENT SETNAME` and `SELECT`; `Resp3` fails.
+async fn fallbackScenario(server: borrow RedisServer, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var config = server.config("/3?client_name=old");
+    config.password("pw")?;
+    var c = await RedisConnection.connect(config)?;
+    expect.that(c.protocol() == 2, "fell back to RESP2");
+    expect.that(c.database() == 3, "selected 3");
+    let name = await c.run(["CLIENT", "GETNAME"][..])?;
+    expect.that(valueIs(name, "old"), "named");
+    config.protocol(RedisProtocol.Resp3);
+    expect.fails(await RedisConnection.connect(config), "Server:ERR", "RESP3 needs HELLO");
+    config.protocol(RedisProtocol.Auto);
+    config.password("wrong")?;
+    expect.fails(await RedisConnection.connect(config), "Auth:WRONGPASS", "wrong password, RESP2");
+    return Ok();
+}
+
+@test
+fn fallsBackToResp2() -> Result<void, TestFailure> {
+    let server = RedisServer.start(["--requirepass", "pw", "--rename-command", "HELLO", "HELLO_GONE"][..]) ?? {
+        return Ok();
+    };
+    var expect = Expect.create();
+    let outcome = Async.run(fallbackScenario(server, mut expect));
+    return expect.result(outcome);
+}
+
+// ── Authentication ──────────────────────────────────────────────────────────────────────────────────────────────
+
+async fn whoAmI(config: borrow RedisConfig) -> Result<String, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    let reply = await c.run(["ACL", "WHOAMI"][..])?;
+    return Ok(String.from(reply.text() ?? "")!);
+}
+
+async fn authScenario(server: borrow RedisServer, expect: borrow mut Expect) -> Result<void, RedisError> {
+    let protocols = [RedisProtocol.Resp3, RedisProtocol.Resp2];
+    for (i in 0..2) {
+        var none = server.config("");
+        none.protocol(protocols[i]);
+        if (i == 0) {
+            expect.fails(await RedisConnection.connect(none), "Auth:NOAUTH", "no password, RESP3");
+        } else {
+            // RESP2 sends nothing on connecting without credentials; the first command finds out.
+            var c = await RedisConnection.connect(none)?;
+            expect.fails(await c.ping(), "Server:NOAUTH", "no password, RESP2");
+        }
+        var wrong = server.config("");
+        wrong.protocol(protocols[i]);
+        wrong.password("nope")?;
+        expect.fails(await RedisConnection.connect(wrong), "Auth:WRONGPASS", "wrong password");
+        var right = server.config("");
+        right.protocol(protocols[i]);
+        right.password("serverpw")?;
+        expect.that((await whoAmI(right)?).view() == "default", "default user");
+        var alice = server.config("");
+        alice.protocol(protocols[i]);
+        alice.credentials("alice", "alicepw")?;
+        expect.that((await whoAmI(alice)?).view() == "alice", "alice");
+        alice.credentials("alice", "serverpw")?;
+        expect.fails(await RedisConnection.connect(alice), "Auth:WRONGPASS", "alice's wrong password");
+    }
+    // Credentials in the URL, percent-encoded.
+    var url = String.create();
+    url.format("redis://bob:p%40ss%3Aw%2Frd@127.0.0.1:{}", server.port)!;
+    let bob = RedisConfig.parse(url.view())?;
+    expect.that((await whoAmI(bob)?).view() == "bob", "bob from the URL");
+    // A user without the right to a command.
+    var limited = server.config("");
+    limited.credentials("limited", "lim")?;
+    var c = await RedisConnection.connect(limited)?;
+    await c.ping()?;
+    expect.fails(await c.get("k"), "Server:NOPERM", "no permission for GET");
+    expect.that(c.lastError().startsWith("NOPERM"), "NOPERM message");
+    expect.that(c.isReady(), "usable after an error reply");
+    return Ok();
+}
+
+@test
+fn authenticates() -> Result<void, TestFailure> {
+    let server = RedisServer.start(
+        [
+            "--requirepass",
+            "serverpw",
+            "--user",
+            "alice",
+            "on",
+            ">alicepw",
+            "~*",
+            "&*",
+            "+@all",
+            "--user",
+            "bob",
+            "on",
+            ">p@ss:w/rd",
+            "~*",
+            "+@all",
+            "--user",
+            "limited",
+            "on",
+            ">lim",
+            "+@connection",
+        ][..],
+    ) ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(authScenario(server, mut expect));
+    return expect.result(outcome);
+}
+
+// ── Strings and counters ────────────────────────────────────────────────────────────────────────────────────────
+
+async fn stringsScenario(config: borrow RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    await c.flushDb()?;
+    await c.set("greeting", "héllo")?;
+    expect.that(isText(await c.get("greeting")?, "héllo"), "get");
+    expect.that((await c.get("missing")?).isNull(), "missing is null");
+    expect.that(await c.setWith("lock", "a", SetOptions.create().ifAbsent().expireSeconds(10))?, "NX set");
+    expect.that(!(await c.setWith("lock", "b", SetOptions.create().ifAbsent())?), "NX kept");
+    expect.that(!(await c.setWith("nothing", "b", SetOptions.create().ifPresent())?), "XX on missing");
+    let ttl = await c.ttl("lock")?;
+    expect.that(ttl > 0 && ttl <= 10, "EX ttl");
+    expect.that(isText(await c.setGet("lock", "c", SetOptions.create().keepTtl())?, "a"), "SET GET old value");
+    expect.that(await c.ttl("lock")? > 0, "KEEPTTL kept it");
+    expect.that(await c.setNx("lock", "d")? == false, "SETNX");
+    await c.setEx("ex", "1", 100)?;
+    let ttlEx = await c.ttl("ex")?;
+    expect.that(ttlEx > 90 && ttlEx <= 100, "SETEX");
+    await c.pSetEx("px", "1", 5000)?;
+    let pttl = await c.pttl("px")?;
+    expect.that(pttl > 4000 && pttl <= 5000, "PSETEX");
+    expect.that(await c.persist("px")?, "persist");
+    expect.that(await c.ttl("px")? == -1, "no expiry");
+    expect.that(await c.ttl("missing")? == -2, "ttl of missing");
+    expect.that(await c.pexpire("px", 60000)?, "pexpire");
+    expect.that(await c.expire("px", 60)?, "expire");
+    expect.that(!(await c.expire("missing", 60)?), "expire missing");
+    // Many keys.
+    await c.mset(["a", "b", "c"][..], ["1", "2", "3"][..])?;
+    let values = await c.mget(["a", "missing", "c"][..])?;
+    expect.that(values.length == 3, "mget length");
+    expect.that(isText(values[0], "1") && values[1].isNull() && isText(values[2], "3"), "mget values");
+    expect.that(await c.existsMany(["a", "b", "missing"][..])? == 2, "exists many");
+    expect.that(await c.exists("a")?, "exists");
+    expect.that(await c.delMany(["a", "b", "missing"][..])? == 2, "del many");
+    expect.that(await c.del("c")?, "del");
+    expect.that(!(await c.del("c")?), "del again");
+    // Counters.
+    expect.that(await c.incr("n")? == 1, "incr");
+    expect.that(await c.incrBy("n", 41)? == 42, "incrby");
+    expect.that(await c.decrBy("n", 50)? == -8, "decrby");
+    expect.that(await c.incrByFloat("f", 10.5)? == 10.5, "incrbyfloat");
+    let f = await c.incrByFloat("f", 0.1)?;
+    expect.that(f > 10.59 && f < 10.61, "incrbyfloat again");
+    expect.fails(await c.incr("greeting"), "Server:ERR", "incr on text");
+    expect.that(c.lastError().startsWith("ERR value is not an integer"), "incr message");
+    // Binary values and a large one.
+    var binary = Vector<u8>.create();
+    for (i in 0..256) {
+        binary.push(truncate<u8>(i))!;
+    }
+    await c.setBytes("binary", binary.view())?;
+    let back = await c.getBytes("binary")? ?? Vector<u8>.create();
+    expect.that(back.view() == binary.view(), "binary round trip");
+    expect.fails(await c.get("binary"), "NotText", "binary is not text");
+    var large = String.create();
+    for (i in 0..65536) {
+        large.append("0123456789abcdef")!;
+    }
+    await c.set("large", large.view())?;
+    let largeBack = await c.get("large")?;
+    expect.that(isText(largeBack, large.view()), "1 MiB value");
+    // Errors.
+    await c.rpush("list", ["x"][..])?;
+    expect.fails(await c.get("list"), "Server:WRONGTYPE", "get on a list");
+    expect.that(c.lastError().startsWith("WRONGTYPE"), "WRONGTYPE message");
+    expect.that(c.isReady() && c.isReusable(), "an error reply leaves the connection usable");
+    expect.fails(await c.run(["NOSUCHCOMMAND"][..]), "Server:ERR", "unknown command");
+    await c.ping()?;
+    return Ok();
+}
+
+@test
+fn readsAndWritesStrings() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    for (resp in 2..4) {
+        var config = server.config(if (resp == 2) "?protocol=2" else "?protocol=3");
+        var expect = Expect.create();
+        let outcome = Async.run(stringsScenario(config, mut expect));
+        expect.result(outcome)?;
+    }
+    return Ok();
+}
+
+// ── Lists, sorted sets, hashes and sets ─────────────────────────────────────────────────────────────────────────
+
+fn textsAre(actual: borrow Vector<String>, expected: Slice<StringView>) -> bool {
+    if (actual.length != expected.length) {
+        return false;
+    }
+    for (i in 0..actual.length) {
+        if (actual[i].view() != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+async fn collectionsScenario(config: borrow RedisConfig, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    await c.flushDb()?;
+    // Lists.
+    expect.that(await c.rpush("q", ["b", "c"][..])? == 2, "rpush");
+    expect.that(await c.lpush("q", ["a"][..])? == 3, "lpush");
+    expect.that(textsAre(await c.lrange("q", 0, -1)?, ["a", "b", "c"][..]), "lrange");
+    expect.that(isText(await c.lindex("q", -1)?, "c"), "lindex");
+    expect.that(await c.llen("q")? == 3, "llen");
+    expect.that(isText(await c.lpop("q")?, "a"), "lpop");
+    expect.that(isText(await c.rpop("q")?, "c"), "rpop");
+    expect.that(await c.lrem("q", 0, "b")? == 1, "lrem");
+    expect.that((await c.lpop("q")?).isNull(), "lpop empty");
+    // Sorted sets: the delayed and reserved queues.
+    expect.that(await c.zadd("z", 3.0, "three")? == 1, "zadd");
+    expect.that(await c.zaddMany("z", [1.0, 2.5, 10.0][..], ["one", "two", "ten"][..])? == 3, "zadd many");
+    expect.that((await c.zscore("z", "two")? ?? 0.0) == 2.5, "zscore");
+    expect.that((await c.zscore("z", "none")?).isNull(), "zscore missing");
+    expect.that(await c.zincrBy("z", 0.5, "two")? == 3.0, "zincrby");
+    expect.that(await c.zcard("z")? == 4, "zcard");
+    expect.that(await c.zcount("z", "-inf", "3")? == 3, "zcount");
+    expect.that(textsAre(await c.zrange("z", 0, 1)?, ["one", "three"][..]) ||
+        textsAre(await c.zrange("z", 0, 1)?, ["one", "two"][..]), "zrange");
+    expect.that(await c.zrangeByScore("z", "(1", "+inf")?.length == 3, "zrangebyscore");
+    expect.that(textsAre(await c.zrangeByScoreLimit("z", "-inf", "+inf", 3, 5)?, ["ten"][..]), "zrangebyscore limit");
+    expect.that(await c.zremRangeByScore("z", "10", "10")? == 1, "zremrangebyscore");
+    expect.that(await c.zremRangeByRank("z", 0, 0)? == 1, "zremrangebyrank");
+    expect.that(await c.zrem("z", ["two", "three", "none"][..])? == 2, "zrem");
+    expect.that(await c.zcard("z")? == 0, "empty");
+    // Hashes: sessions and cache tags.
+    expect.that(await c.hset("h", "name", "Ada")? == 1, "hset");
+    expect.that(await c.hsetMany("h", ["age", "city"][..], ["36", "London"][..])? == 2, "hset many");
+    expect.that(isText(await c.hget("h", "city")?, "London"), "hget");
+    expect.that((await c.hget("h", "none")?).isNull(), "hget missing");
+    let all = await c.hgetAll("h")?;
+    var found = 0;
+    for (pair in all.view()) {
+        if ((pair.key.view() == "name" && pair.value.view() == "Ada") ||
+            (pair.key.view() == "age" && pair.value.view() == "36") ||
+            (pair.key.view() == "city" && pair.value.view() == "London")) {
+            found += 1;
+        }
+    }
+    expect.that(all.length == 3 && found == 3, "hgetall");
+    expect.that(await c.hincrBy("h", "age", 1)? == 37, "hincrby");
+    expect.that(await c.hexists("h", "age")?, "hexists");
+    expect.that(await c.hdel("h", ["age", "none"][..])? == 1, "hdel");
+    expect.that(await c.hlen("h")? == 2, "hlen");
+    expect.that((await c.hgetAll("none")?).length == 0, "hgetall missing");
+    // Sets.
+    expect.that(await c.sadd("s", ["x", "y", "x"][..])? == 2, "sadd");
+    expect.that(await c.sismember("s", "y")?, "sismember");
+    expect.that(!(await c.sismember("s", "z")?), "not a member");
+    expect.that(await c.smembers("s")?.length == 2, "smembers");
+    expect.that(await c.srem("s", ["x"][..])? == 1, "srem");
+    expect.that(await c.scard("s")? == 1, "scard");
+    return Ok();
+}
+
+@test
+fn usesCollections() -> Result<void, TestFailure> {
+    let server = RedisServer.start([][..]) ?? { return Ok(); };
+    for (resp in 2..4) {
+        var config = server.config(if (resp == 2) "?protocol=2" else "?protocol=3");
+        var expect = Expect.create();
+        let outcome = Async.run(collectionsScenario(config, mut expect));
+        expect.result(outcome)?;
+    }
+    return Ok();
+}
+
+// ── Every RESP3 type, from the server ───────────────────────────────────────────────────────────────────────────
+
+async fn debugProtocol(c: borrow mut RedisConnection, kind: StringView) -> Result<RedisValue, RedisError> {
+    return await c.run(["DEBUG", "PROTOCOL", kind][..]);
+}
+
+async fn typesScenario(server: borrow RedisServer, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(server.config("?protocol=3"))?;
+    let double = await debugProtocol(mut c, "double")?;
+    expect.that(double is RedisValue.Double(_) && (double.double() ?? 0.0) == 3.141, "double");
+    let big = await debugProtocol(mut c, "bignum")?;
+    expect.that(big is RedisValue.BigNumber(_) && valueIs(big, "1234567999999999999999999999999999999"), "bignum");
+    let yes = await debugProtocol(mut c, "true")?;
+    expect.that(yes is RedisValue.Boolean(true), "true");
+    let no = await debugProtocol(mut c, "false")?;
+    expect.that(no is RedisValue.Boolean(false) && no.boolean() == Some(false), "false");
+    let nothing = await debugProtocol(mut c, "null")?;
+    expect.that(nothing is RedisValue.Null, "null");
+    let verbatim = await debugProtocol(mut c, "verbatim")?;
+    expect.that(verbatim is RedisValue.Verbatim(_, _) && valueIs(verbatim, "This is a verbatim\nstring"), "verbatim");
+    let map = await debugProtocol(mut c, "map")?;
+    expect.that(map is RedisValue.Map(_), "map");
+    expect.that(map.field("1").isSome(), "map field");
+    let set = await debugProtocol(mut c, "set")?;
+    expect.that(set is RedisValue.Set(_) && (set.items() ?? [][..]).length == 3, "set");
+    let attributed = await debugProtocol(mut c, "attrib")?;
+    expect.that(valueIs(attributed, "Some real reply following the attribute"), "attribute skipped");
+    // A push, then the reply: the push waits in the queue.
+    let afterPush = await debugProtocol(mut c, "push")?;
+    let push = c.takePush();
+    expect.that(push.isSome(), "push queued");
+    match (push) {
+        Some(p) => { expect.that(p is RedisValue.Push(_), "a Push"); }
+        null => {}
+    }
+    expect.that(afterPush is RedisValue.Simple(_) || afterPush is RedisValue.Bulk(_), "reply after the push");
+    // RESP2 gets the same as older types.
+    var old = await RedisConnection.connect(server.config("?protocol=2"))?;
+    let oldDouble = await debugProtocol(mut old, "double")?;
+    expect.that(oldDouble is RedisValue.Bulk(_) && (oldDouble.double() ?? 0.0) == 3.141, "double in RESP2");
+    let oldTrue = await debugProtocol(mut old, "true")?;
+    expect.that(oldTrue.boolean() == Some(true), "true in RESP2");
+    let oldMap = await debugProtocol(mut old, "map")?;
+    expect.that(oldMap is RedisValue.Array(_) && oldMap.field("1").isSome(), "map in RESP2");
+    return Ok();
+}
+
+@test
+fn readsEveryResp3TypeFromTheServer() -> Result<void, TestFailure> {
+    let server = RedisServer.start(["--enable-debug-command", "yes"][..]) ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(typesScenario(server, mut expect));
+    return expect.result(outcome);
+}
+
+// ── Unix domain sockets ─────────────────────────────────────────────────────────────────────────────────────────
+
+async fn socketScenario(server: borrow RedisServer, expect: borrow mut Expect) -> Result<void, RedisError> {
+    let path = server.path("redis.sock");
+    var url = String.create();
+    url.format("unix://{}?db=1&password=sockpw", path.view())!;
+    var c = await RedisConnection.connect(RedisConfig.parse(url.view())?)?;
+    expect.that(c.database() == 1 && !c.isTls(), "over the socket, database 1");
+    await c.set("via", "socket")?;
+    var built = RedisConfig.unixSocket(path.view())?;
+    built.password("sockpw")?;
+    built.database(1);
+    built.protocol(RedisProtocol.Resp2);
+    var d = await RedisConnection.connect(built)?;
+    expect.that(isText(await d.get("via")?, "socket"), "the same server");
+    expect.fails(await RedisConnection.connect(RedisConfig.unixSocket("/nonexistent/redis.sock")?), "Io", "no socket");
+    return Ok();
+}
+
+@test
+fn connectsOverAUnixSocket() -> Result<void, TestFailure> {
+    if (!installed()) {
+        return Ok();
+    }
+    let dir = Directory.temporary()!;
+    var path = String.from(dir.view())!;
+    path.append("/redis.sock")!;
+    let server = RedisServer.launch(
+        dir,
+        ["--unixsocket", path.view(), "--unixsocketperm", "700", "--requirepass", "sockpw"][..],
+        false,
+    );
+    var expect = Expect.create();
+    let outcome = Async.run(socketScenario(server, mut expect));
+    return expect.result(outcome);
+}

@@ -1,0 +1,455 @@
+// Tests that need no server: RESP reading and writing, commands, SHA-1, URLs and error kinds.
+
+/// Decodes the whole of `text`, which must be one complete value.
+fn decoded(text: StringView) -> Result<RedisValue, TestFailure> {
+    let bytes = text.bytes();
+    match (Resp.measure(bytes)) {
+        Ok(Some(n)) => { Check.equalU64(bytes.length as u64, n as u64)?; }
+        Ok(null) => { return Err(TestFailure.create("incomplete")); }
+        Err(_) => { return Err(TestFailure.create("refused")); }
+    }
+    match (Resp.decode(bytes)) {
+        Ok((value, used)) => {
+            Check.equalU64(bytes.length as u64, used as u64)?;
+            return Ok(value);
+        }
+        Err(_) => { return Err(TestFailure.create("decode failed")); }
+    }
+}
+
+/// Every proper prefix of `text` is incomplete, not an error, and the whole is complete.
+fn incompleteUntilEnd(text: StringView) -> Result<void, TestFailure> {
+    let bytes = text.bytes();
+    for (i in 0..bytes.length) {
+        match (Resp.measure(bytes[0..i])) {
+            Ok(null) => {}
+            Ok(Some(_)) => { return Check.fail("a prefix measured complete"); }
+            Err(_) => { return Check.fail("a prefix was refused"); }
+        }
+    }
+    match (Resp.measure(bytes)) {
+        Ok(Some(n)) => { return Check.equalU64(bytes.length as u64, n as u64); }
+        _ => { return Check.fail("the whole is not complete"); }
+    }
+}
+
+fn refused(text: StringView) -> Result<void, TestFailure> {
+    match (Resp.measure(text.bytes())) {
+        Err(RedisError.Protocol) => { return Ok(); }
+        Err(RedisError.TooLarge) => { return Ok(); }
+        _ => { return Check.fail(text); }
+    }
+}
+
+fn textIs(value: borrow RedisValue, expected: StringView) -> Result<void, TestFailure> {
+    match (value.text()) {
+        Some(t) => { return Check.equalText(expected, t); }
+        null => { return Check.fail("not text"); }
+    }
+}
+
+/// Encodes `value` and decodes it again, which must give the same bytes when encoded once more.
+fn roundTrips(value: borrow RedisValue) -> Result<void, TestFailure> {
+    var first = Vector<u8>.create();
+    Resp.encode(value, mut first)!;
+    let back = decoded(StringView.fromUtf8(first.view())!)?;
+    var second = Vector<u8>.create();
+    Resp.encode(back, mut second)!;
+    return Check.equalBytes(first.view(), second.view());
+}
+
+// ── RESP2 ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn decodesResp2() -> Result<void, TestFailure> {
+    let ok = decoded("+OK\r\n")?;
+    Check.isTrue(ok.isStatus("OK"), "+OK")?;
+    let err = decoded("-WRONGTYPE Operation against a key\r\n")?;
+    Check.isTrue(err.isError(), "error")?;
+    textIs(err, "WRONGTYPE Operation against a key")?;
+    let n = decoded(":-42\r\n")?;
+    Check.equalI64(-42, n.integer()!)?;
+    let bulk = decoded("$5\r\nhe\r\no\r\n")?; // binary-safe: a CRLF inside
+    textIs(bulk, "he\r\no")?;
+    let empty = decoded("$0\r\n\r\n")?;
+    textIs(empty, "")?;
+    Check.isTrue(decoded("$-1\r\n")?.isNull(), "null bulk")?;
+    Check.isTrue(decoded("*-1\r\n")?.isNull(), "null array")?;
+    let array = decoded("*3\r\n$3\r\nfoo\r\n:7\r\n*2\r\n$-1\r\n+x\r\n")?;
+    let items = array.items()!;
+    Check.equalU64(3, items.length as u64)?;
+    textIs(items[0], "foo")?;
+    Check.equalI64(7, items[1].integer()!)?;
+    let inner = items[2].items()!;
+    Check.isTrue(inner[0].isNull(), "nested null")?;
+    Check.isTrue(inner[1].isStatus("x"), "nested status")?;
+    let none = decoded("*0\r\n")?;
+    Check.equalU64(0, none.items()!.length as u64)?;
+    // Numbers sent as bulk strings, as RESP2 sends ZSCORE and INCRBYFLOAT.
+    let score = decoded("$4\r\n2.75\r\n")?;
+    Check.isTrue(score.double()! == 2.75, "bulk double")?;
+    let count = decoded("$2\r\n12\r\n")?;
+    Check.equalI64(12, count.integer()!)?;
+    return Ok();
+}
+
+// ── RESP3 ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn decodesEveryResp3Type() -> Result<void, TestFailure> {
+    Check.isTrue(decoded("_\r\n")?.isNull(), "null")?;
+    Check.isTrue(decoded(",3.25\r\n")?.double()! == 3.25, "double")?;
+    Check.isTrue(decoded(",-1e10\r\n")?.double()! == -1.0e10, "exponent")?;
+    let inf = decoded(",inf\r\n")?.double()!;
+    Check.isTrue(inf > 1.0e308, "inf")?;
+    let minusInf = decoded(",-inf\r\n")?.double()!;
+    Check.isTrue(minusInf < -1.0e308, "-inf")?;
+    let nan = decoded(",nan\r\n")?.double()!;
+    Check.isTrue(nan != nan, "nan")?;
+    Check.isTrue(decoded("#t\r\n")?.boolean()!, "true")?;
+    Check.isFalse(decoded("#f\r\n")?.boolean()!, "false")?;
+    let big = decoded("(3492890328409238509324850943850943825024385\r\n")?;
+    Check.isTrue(big is RedisValue.BigNumber(_), "big number")?;
+    textIs(big, "3492890328409238509324850943850943825024385")?;
+    Check.isTrue(big.integer() == null, "too big for i64")?;
+    let blobError = decoded("!21\r\nSYNTAX invalid syntax\r\n")?;
+    Check.isTrue(blobError.isError(), "blob error")?;
+    textIs(blobError, "SYNTAX invalid syntax")?;
+    let verbatim = decoded("=15\r\ntxt:Some string\r\n")?;
+    textIs(verbatim, "Some string")?;
+    match (verbatim) {
+        RedisValue.Verbatim(format, _) => { Check.equalBytes("txt".bytes(), format.view())?; }
+        _ => { return Check.fail("not verbatim"); }
+    }
+    let map = decoded("%2\r\n+first\r\n:1\r\n$6\r\nsecond\r\n#t\r\n")?;
+    Check.isTrue(map is RedisValue.Map(_), "map")?;
+    Check.equalU64(4, map.items()!.length as u64)?;
+    Check.equalI64(1, map.field("first")!.integer()!)?;
+    Check.isTrue(map.field("second")!.boolean()!, "map value")?;
+    Check.isTrue(map.field("third") == null, "missing key")?;
+    let set = decoded("~3\r\n+a\r\n+b\r\n:3\r\n")?;
+    Check.isTrue(set is RedisValue.Set(_), "set")?;
+    Check.equalU64(3, set.items()!.length as u64)?;
+    let push = decoded(">3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n")?;
+    Check.isTrue(push is RedisValue.Push(_), "push")?;
+    textIs(push.items()![2], "hi")?;
+    // An attribute is skipped; the value it annotates is the reply.
+    let annotated = decoded("|1\r\n+key-popularity\r\n%1\r\n$1\r\na\r\n,0.19\r\n*2\r\n:2039123\r\n:9543892\r\n")?;
+    Check.isTrue(annotated is RedisValue.Array(_), "attribute skipped")?;
+    Check.equalI64(2039123, annotated.items()![0].integer()!)?;
+    return Ok();
+}
+
+@test
+fn partialRepliesWaitForTheRest() -> Result<void, TestFailure> {
+    incompleteUntilEnd("+OK\r\n")?;
+    incompleteUntilEnd(":1234567\r\n")?;
+    incompleteUntilEnd("$12\r\nhello\r\nworld\r\n")?;
+    incompleteUntilEnd("*2\r\n$3\r\nfoo\r\n*1\r\n$-1\r\n")?;
+    incompleteUntilEnd("%1\r\n+k\r\n~2\r\n,1.5\r\n#t\r\n")?;
+    incompleteUntilEnd(">2\r\n+invalidate\r\n*1\r\n$3\r\nkey\r\n")?;
+    incompleteUntilEnd("=8\r\ntxt:abcd\r\n")?;
+    incompleteUntilEnd("|1\r\n+a\r\n+b\r\n:5\r\n")?;
+    // Two replies back to back: the first is measured alone.
+    let two = "+OK\r\n:5\r\n".bytes();
+    match (Resp.measure(two)) {
+        Ok(Some(n)) => { Check.equalU64(5, n as u64)?; }
+        _ => { return Check.fail("first of two"); }
+    }
+    // A reply fed a byte at a time, as a socket could deliver it.
+    let whole = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nvalue\r\n".bytes();
+    var buffer = Vector<u8>.create();
+    var done = false;
+    for (b in whole) {
+        Check.isFalse(done, "complete before the end")?;
+        buffer.push(b)!;
+        match (Resp.parse(buffer.view())) {
+            Ok(Some((value, used))) => {
+                Check.equalU64(whole.length as u64, used as u64)?;
+                textIs(value.items()![2], "value")?;
+                done = true;
+            }
+            Ok(null) => {}
+            Err(_) => { return Check.fail("refused"); }
+        }
+    }
+    return Check.isTrue(done, "parsed at the end");
+}
+
+@test
+fn refusesWhatIsNotResp() -> Result<void, TestFailure> {
+    refused("?what\r\n")?;
+    refused("+OK\n")?; // a bare LF
+    refused("$abc\r\n")?;
+    refused("$-2\r\n")?;
+    refused("$3\r\nabcd\r\n")?; // the body is longer than announced
+    refused("*-5\r\n")?;
+    refused("$999999999999\r\n")?; // over 512 MiB
+    match (Resp.decode("#x\r\n".bytes())) {
+        Err(RedisError.Protocol) => {}
+        _ => { return Check.fail("bad boolean"); }
+    }
+    match (Resp.decode(",abc\r\n".bytes())) {
+        Err(RedisError.Protocol) => {}
+        _ => { return Check.fail("bad double"); }
+    }
+    // Nesting deeper than 512 levels.
+    var deep = Vector<u8>.create();
+    for (i in 0..600) {
+        deep.extend("*1\r\n".bytes())!;
+    }
+    deep.extend(":1\r\n".bytes())!;
+    match (Resp.parse(deep.view())) {
+        Err(RedisError.TooLarge) => {}
+        _ => { return Check.fail("too deep"); }
+    }
+    return Ok();
+}
+
+@test
+fn encodesAndDecodesAgain() -> Result<void, TestFailure> {
+    var items = Vector<RedisValue>.create();
+    items.push(RedisValue.Simple(Vector<u8>.create()))!;
+    var bulk = Vector<u8>.create();
+    bulk.extend("a\r\nb".bytes())!;
+    items.push(RedisValue.Bulk(bulk))!;
+    items.push(RedisValue.Integer(-9223372036854775807))!;
+    items.push(RedisValue.Null)!;
+    items.push(RedisValue.Double(0.1))!;
+    items.push(RedisValue.Boolean(false))!;
+    var format = Vector<u8>.create();
+    format.extend("mkd".bytes())!;
+    var text = Vector<u8>.create();
+    text.extend("# hi".bytes())!;
+    items.push(RedisValue.Verbatim(format, text))!;
+    var inner = Vector<RedisValue>.create();
+    inner.push(RedisValue.Integer(1))!;
+    items.push(RedisValue.Set(inner))!;
+    let array = RedisValue.Array(items);
+    roundTrips(array)?;
+    let copy = array.copy()!;
+    roundTrips(copy)?;
+    var out = Vector<u8>.create();
+    Resp.encode(RedisValue.Double(1.0 / 0.0), mut out)!;
+    return Check.equalBytes(",inf\r\n".bytes(), out.view());
+}
+
+// ── Commands ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn writesCommands() -> Result<void, TestFailure> {
+    var cmd = RedisCommand.create("SET")!;
+    cmd.arg("key")!;
+    cmd.bytes("v\r\n".bytes())!;
+    cmd.arg("PX")!;
+    cmd.uint(1500)!;
+    var out = Vector<u8>.create();
+    cmd.encodeInto(mut out)!;
+    Check.equalBytes("*5\r\n$3\r\nSET\r\n$3\r\nkey\r\n$3\r\nv\r\n\r\n$2\r\nPX\r\n$4\r\n1500\r\n".bytes(), out.view())?;
+    Check.equalU64(5, cmd.length() as u64)?;
+    Check.equalBytes("SET".bytes(), cmd.name())?;
+    Check.isTrue(cmd.named("SET"), "named")?;
+    var lower = RedisCommand.create("multi")!;
+    Check.isTrue(lower.named("MULTI"), "any case")?;
+    lower.int(-12)!;
+    lower.float(2.5)!;
+    lower.float(-1.0 / 0.0)!;
+    lower.int(0)!;
+    out.clear();
+    lower.encodeInto(mut out)!;
+    Check.equalBytes("*5\r\n$5\r\nmulti\r\n$3\r\n-12\r\n$3\r\n2.5\r\n$4\r\n-inf\r\n$1\r\n0\r\n".bytes(), out.view())?;
+    let of = RedisCommand.of(["CLIENT", "SETNAME", "worker"][..])!;
+    out.clear();
+    of.encodeInto(mut out)!;
+    Check.equalBytes("*3\r\n$6\r\nCLIENT\r\n$7\r\nSETNAME\r\n$6\r\nworker\r\n".bytes(), out.view())?;
+    var pipeline = RedisPipeline.create();
+    pipeline.add(cmd)!;
+    pipeline.addParts(["PING"][..])!;
+    Check.equalU64(2, pipeline.length() as u64)?;
+    return Ok();
+}
+
+@test
+fn setOptionsBuildArguments() -> Result<void, TestFailure> {
+    var cmd = RedisCommand.create("SET")!;
+    SetOptions.create().ifAbsent().expireMillis(30000).addTo(mut cmd)!;
+    var out = Vector<u8>.create();
+    cmd.encodeInto(mut out)!;
+    Check.equalBytes("*4\r\n$3\r\nSET\r\n$2\r\nNX\r\n$2\r\nPX\r\n$5\r\n30000\r\n".bytes(), out.view())?;
+    var keep = RedisCommand.create("SET")!;
+    SetOptions.create().keepTtl().ifPresent().addTo(mut keep)!;
+    out.clear();
+    keep.encodeInto(mut out)!;
+    Check.equalBytes("*3\r\n$3\r\nSET\r\n$2\r\nXX\r\n$7\r\nKEEPTTL\r\n".bytes(), out.view())?;
+    return Ok();
+}
+
+// ── SHA-1 ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn sha1Is(input: StringView, expected: StringView) -> Result<void, TestFailure> {
+    let digest = sha1Hex(input.bytes());
+    return Check.equalBytes(expected.bytes(), digest[..]);
+}
+
+@test
+fn sha1KnownAnswers() -> Result<void, TestFailure> {
+    // FIPS 180-2 appendix A, and the empty message.
+    sha1Is("", "da39a3ee5e6b4b0d3255bfef95601890afd80709")?;
+    sha1Is("abc", "a9993e364706816aba3e25717850c26c9cd0d89d")?;
+    sha1Is("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "84983e441c3bd26ebaae4aa1f95129e5e54670f1")?;
+    var million = Vector<u8>.create();
+    million.resize(1000000, 'a')!;
+    let digest = sha1Hex(million.view());
+    Check.equalBytes("34aa973cd4c4daa4f61eeb2bdbad27316534016f".bytes(), digest[..])?;
+    // 55, 56 and 64 bytes: the padding's edges.
+    sha1Is("1234567890123456789012345678901234567890123456789012345", "827a683fdfdbef225a2421078b7789b134c7eafa")?;
+    sha1Is("12345678901234567890123456789012345678901234567890123456", "0a84666b66e843a4146088fb46aabaa998b4c2b1")?;
+    sha1Is("1234567890123456789012345678901234567890123456789012345678901234", "c71490fc24aa3d19e11282da77032dd9cdb33103")?;
+    let script = RedisScript.create("return 1")!;
+    Check.equalText("e0e1f9fabfc9d4800c877a703b823ac0578ff8db", script.hash())?;
+    return Ok();
+}
+
+// ── URLs ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn parsesUrls() -> Result<void, TestFailure> {
+    let plain = RedisConfig.parse("redis://cache.internal")!;
+    Check.equalText("cache.internal", plain.host())?;
+    Check.equalU64(6379, plain.port() as u64)?;
+    Check.equalU64(0, plain.databaseNumber() as u64)?;
+    Check.isFalse(plain.hasCredentials(), "no credentials")?;
+    Check.isFalse(plain.isTls(), "no TLS")?;
+
+    let full = RedisConfig.parse("redis://app:s%40cret@10.0.0.5:6380/3?client_name=worker&timeout=1.5&connect_timeout=2")!;
+    Check.equalText("10.0.0.5", full.host())?;
+    Check.equalU64(6380, full.port() as u64)?;
+    Check.equalText("app", full.user())?;
+    Check.equalText("s@cret", full.passwordText())?;
+    Check.isTrue(full.hasCredentials(), "credentials")?;
+    Check.equalU64(3, full.databaseNumber() as u64)?;
+    Check.equalText("worker", full.connectionName())?;
+    Check.equalU64(1500, full.commandMillisecond())?;
+    Check.equalU64(2000, full.connectMillisecond())?;
+
+    let passwordOnly = RedisConfig.parse("redis://:secret@localhost/")!;
+    Check.equalText("", passwordOnly.user())?;
+    Check.equalText("secret", passwordOnly.passwordText())?;
+    Check.equalU64(0, passwordOnly.databaseNumber() as u64)?;
+
+    let v6 = RedisConfig.parse("redis://[::1]:7000?db=5&protocol=resp2")!;
+    Check.equalText("::1", v6.host())?;
+    Check.equalU64(7000, v6.port() as u64)?;
+    Check.equalU64(5, v6.databaseNumber() as u64)?;
+    Check.isTrue(v6.protocolVersion() is RedisProtocol.Resp2, "resp2")?;
+
+    let secure = RedisConfig.parse("rediss://default:pw@redis.example.com:6390/1")!;
+    Check.isTrue(secure.isTls(), "rediss")?;
+    Check.equalText("redis.example.com", secure.serverName())?;
+    let insecure = RedisConfig.parse("rediss://redis.example.com#insecure")!;
+    Check.isTrue(insecure.isTls(), "insecure rediss")?;
+
+    let bare = RedisConfig.parse("redis://")!;
+    Check.equalText("127.0.0.1", bare.host())?;
+    let three = RedisConfig.parse("redis://h?protocol=3")!;
+    Check.isTrue(three.protocolVersion() is RedisProtocol.Resp3, "resp3")?;
+
+    let socket = RedisConfig.parse("unix:///run/redis/redis%20server.sock?db=4&password=pw")!;
+    Check.equalText("/run/redis/redis server.sock", socket.socket())?;
+    Check.equalU64(4, socket.databaseNumber() as u64)?;
+    Check.equalText("pw", socket.passwordText())?;
+    let socketCredentials = RedisConfig.parse("redis+unix://app:pw@/tmp/r.sock")!;
+    Check.equalText("/tmp/r.sock", socketCredentials.socket())?;
+    Check.equalText("app", socketCredentials.user())?;
+    Check.equalText("", plain.socket())?;
+    let queried = RedisConfig.parse("redis://h?user=app&pass=p%26w")!;
+    Check.equalText("app", queried.user())?;
+    Check.equalText("p&w", queried.passwordText())?;
+    Check.isTrue(queried.hasCredentials(), "credentials from the query")?;
+    let local = RedisConfig.unixSocket("/tmp/x.sock")!;
+    Check.equalText("/tmp/x.sock", local.clone()!.socket())?;
+
+    let wrong = ["http://h", "redis://h:0", "redis://h:99999", "redis://h/x", "redis://[::1", "redis://h?protocol=4",
+        "redis://h?timeout=-1", "redis://%zz@h", "unix://", "unix://host/path"];
+    for (url in wrong) {
+        match (RedisConfig.parse(url)) {
+            Err(RedisError.Config) => {}
+            _ => { return Check.fail(url); }
+        }
+    }
+    var built = RedisConfig.create("127.0.0.1", 6379)!;
+    built.credentials("app", "pw")!;
+    built.database(2);
+    let copy = built.clone()!;
+    Check.equalText("app", copy.user())?;
+    Check.equalU64(2, copy.databaseNumber() as u64)?;
+    return Ok();
+}
+
+// ── Errors ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn errorKindsFromTheFirstWord() -> Result<void, TestFailure> {
+    Check.isTrue(RedisErrors.kindOf("ERR unknown command".bytes()) is ServerErrorKind.Generic, "ERR")?;
+    Check.isTrue(RedisErrors.kindOf("WRONGTYPE Operation".bytes()) is ServerErrorKind.WrongType, "WRONGTYPE")?;
+    Check.isTrue(RedisErrors.kindOf("NOSCRIPT No matching script".bytes()) is ServerErrorKind.NoScript, "NOSCRIPT")?;
+    Check.isTrue(RedisErrors.kindOf("WRONGPASS invalid".bytes()) is ServerErrorKind.WrongPass, "WRONGPASS")?;
+    Check.isTrue(RedisErrors.kindOf("NOAUTH Authentication required.".bytes()) is ServerErrorKind.NoAuth, "NOAUTH")?;
+    Check.isTrue(RedisErrors.kindOf("EXECABORT Transaction".bytes()) is ServerErrorKind.ExecAbort, "EXECABORT")?;
+    Check.isTrue(RedisErrors.kindOf("MOVED 3999 127.0.0.1:6381".bytes()) is ServerErrorKind.Redirect, "MOVED")?;
+    Check.isTrue(RedisErrors.kindOf("BUSYKEY Target key".bytes()) is ServerErrorKind.Busy, "BUSYKEY")?;
+    Check.isTrue(RedisErrors.kindOf("NOPROTO sorry".bytes()) is ServerErrorKind.NoProto, "NOPROTO")?;
+    Check.isTrue(RedisErrors.kindOf("SOMETHING else".bytes()) is ServerErrorKind.Other, "other")?;
+    Check.isTrue(RedisErrors.kindOf("".bytes()) is ServerErrorKind.Other, "empty")?;
+    Check.equalText("WRONGTYPE", RedisErrors.describe(RedisError.Server(ServerErrorKind.WrongType)))?;
+    Check.equalText("timed out", RedisErrors.describe(RedisError.Timeout))?;
+    return Ok();
+}
+
+@test
+fn valueAccessors() -> Result<void, TestFailure> {
+    Check.isTrue(RedisValue.Integer(1).boolean()!, "1 is true")?;
+    Check.isTrue(RedisValue.Integer(2).boolean() == null, "2 is no boolean")?;
+    Check.equalI64(3, RedisValue.Double(3.0).integer()!)?;
+    Check.isTrue(RedisValue.Double(3.5).integer() == null, "3.5 is no integer")?;
+    Check.isTrue(RedisValue.Null.text() == null, "null has no text")?;
+    var bad = Vector<u8>.create();
+    bad.push(0xFF)!;
+    let notUtf8 = RedisValue.Bulk(bad);
+    Check.isTrue(notUtf8.text() == null, "not UTF-8")?;
+    Check.equalU64(1, notUtf8.bytes()!.length as u64)?;
+    match (textOf(notUtf8)) {
+        Err(RedisError.NotText) => {}
+        _ => { return Check.fail("NotText"); }
+    }
+    Check.equalU64(0, blockingMillis(0, 5.0))?;
+    Check.equalU64(6000, blockingMillis(100, 5.0))?;
+    Check.equalU64(9000, blockingMillis(9000, 1.0))?;
+    Check.equalU64(0, blockingMillis(9000, 0.0))?;
+    return Ok();
+}
+
+// ── Session tracking ─────────────────────────────────────────────────────────────────────────────────────────
+
+fn changes(parts: Slice<StringView>) -> bool => changesSession(RedisCommand.of(parts)!);
+
+@test
+fn knowsWhichCommandsChangeTheSession() -> Result<void, TestFailure> {
+    Check.isFalse(changes(["GET", "k"][..]), "GET")?;
+    Check.isFalse(changes(["client", "id"][..]), "CLIENT ID")?;
+    Check.isFalse(changes(["CLIENT", "GetName"][..]), "CLIENT GETNAME")?;
+    Check.isTrue(changes(["CLIENT", "TRACKING", "ON"][..]), "CLIENT TRACKING")?;
+    Check.isTrue(changes(["CLIENT"][..]), "CLIENT alone")?;
+    Check.isTrue(changes(["multi"][..]), "MULTI")?;
+    Check.isTrue(changes(["SELECT", "2"][..]), "SELECT")?;
+    Check.isTrue(changes(["subscribe", "c"][..]), "SUBSCRIBE")?;
+    Check.isTrue(databaseArgument(RedisCommand.of(["SELECT", "12"][..])!) == Some(12u32), "database 12")?;
+    Check.isTrue(databaseArgument(RedisCommand.of(["SELECT", "x"][..])!).isNull(), "not a number")?;
+    var pipeline = RedisPipeline.create();
+    pipeline.addParts(["SET", "a", "1"][..])!;
+    Check.isFalse(pipeline.changesState(), "plain pipeline")?;
+    pipeline.addParts(["SELECT", "1"][..])!;
+    Check.isTrue(pipeline.changesState(), "pipeline with SELECT")?;
+    pipeline.clear();
+    return Check.isFalse(pipeline.changesState(), "cleared");
+}

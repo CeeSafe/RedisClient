@@ -1,0 +1,255 @@
+// The live tests' server and helpers. Each live test starts its own /usr/bin/redis-server on 127.0.0.1, on a free
+// port, with nothing saved to disk and a temporary directory of its own, and stops it when the test ends (the
+// `RedisServer` drops). Where redis-server is not installed, the live tests pass without running.
+//
+// Each scenario is an async fn run with `Async.run(...)` (or `Async.runWorkers`) from the sync test, as in
+// PostgresClient's live tests. A scenario notes what it saw in an `Expect` and returns a `RedisError` only for a
+// failure it did not expect; the test then reports both.
+
+const SERVER: StringView = "/usr/bin/redis-server";
+
+struct RedisServer {
+    child: ChildProcess;
+    port: u16;
+    dir: String;
+    extra: Vector<String>;
+
+    drop {
+        match (this.child.kill()) {
+            Ok() => {}
+            Err(_) => {}
+        }
+        match (this.child.wait()) {
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        match (Directory.list(this.dir.view())) {
+            Ok(names) => {
+                for (name in names.view()) {
+                    var path = String.create();
+                    path.append(this.dir.view())!;
+                    path.append("/")!;
+                    path.append(name.view())!;
+                    match (File.remove(path.view())) {
+                        Ok() => {}
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        match (Directory.remove(this.dir.view())) {
+            Ok() => {}
+            Err(_) => {}
+        }
+    }
+}
+
+impl RedisServer {
+    /// A server on a free port with `extra` arguments after the usual ones (`--requirepass`, `--user`, …), or `null`
+    /// when redis-server is not installed.
+    fn start(extra: Slice<StringView>) -> RedisServer? {
+        if (!installed()) {
+            return null;
+        }
+        return RedisServer.launch(Directory.temporary()!, extra, false);
+    }
+
+    /// A server in `dir` (which it removes when it stops). With `tls`, its port is a TLS port and plain TCP is off.
+    fn launch(dir: String, extra: Slice<StringView>, tls: bool) -> RedisServer {
+        var kept = Vector<String>.create();
+        if (tls) {
+            kept.push(String.from("--port")!)!;
+            kept.push(String.from("0")!)!;
+        }
+        for (e in extra) {
+            kept.push(String.from(e)!)!;
+        }
+        let port = freePort();
+        let child = spawnServer(port, dir.view(), kept.view(), tls);
+        var server = RedisServer { child: child, port: port, dir: dir, extra: kept };
+        server.waitUntilListening();
+        return server;
+    }
+
+    fn waitUntilListening(borrow this) {
+        for (i in 0..500) {
+            match (TcpStream.connect("127.0.0.1", this.port)) {
+                Ok(_) => { return; }
+                Err(_) => { Thread.sleep(10); }
+            }
+        }
+        Console.writeLine("redis-server did not start");
+        Process.exit(3);
+    }
+
+    /// A configuration for this server: `redis://127.0.0.1:port` followed by `rest` (a path and query, or "").
+    fn config(borrow this, rest: StringView) -> RedisConfig {
+        var url = String.create();
+        url.format("redis://127.0.0.1:{}", this.port)!;
+        url.append(rest)!;
+        return RedisConfig.parse(url.view())!;
+    }
+
+    /// The path of `name` in the server's directory.
+    fn path(borrow this, name: StringView) -> String {
+        var p = String.create();
+        p.append(this.dir.view())!;
+        p.append("/")!;
+        p.append(name)!;
+        return p;
+    }
+
+    /// Stops the server and starts it again on the same port, as a restart in production would.
+    fn restart(borrow mut this) {
+        this.child.kill()!;
+        let _ = this.child.wait();
+        this.child = spawnServer(this.port, this.dir.view(), this.extra.view(), false);
+        this.waitUntilListening();
+    }
+}
+
+fn installed() -> bool {
+    match (File.open(SERVER)) {
+        Ok(_) => { return true; }
+        Err(_) => { return false; }
+    }
+}
+
+fn spawnServer(port: u16, dir: StringView, extra: Slice<String>, tls: bool) -> ChildProcess {
+    var portText = String.create();
+    portText.format("{}", port)!;
+    var args = Vector<StringView>.create();
+    args.push(if (tls) "--tls-port" else "--port")!;
+    args.push(portText.view())!;
+    args.push("--bind")!;
+    args.push("127.0.0.1")!;
+    args.push("--save")!;
+    args.push("")!;
+    args.push("--appendonly")!;
+    args.push("no")!;
+    args.push("--dir")!;
+    args.push(dir)!;
+    for (e in extra) {
+        args.push(e.view())!;
+    }
+    let options = ChildOptions.quiet();
+    return Process.spawn(SERVER, args, options)!;
+}
+
+/// A port nothing listens on now.
+fn freePort() -> u16 {
+    let listener = TcpListener.bind("127.0.0.1", 0)!;
+    return listener.port()!;
+}
+
+/// A whole file. Test setup, so failure stops the test.
+fn readFile(path: StringView) -> Vector<u8> {
+    var file = File.open(path)!;
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        out.extend(buffer[0..n])!;
+    }
+    return out;
+}
+
+/// What a scenario saw that it should not have: the names of the expectations that failed.
+struct Expect {
+    failed: String;
+    count: usize;
+}
+
+impl Expect {
+    fn create() -> Expect => Expect { failed: String.create(), count: 0 };
+
+    /// Notes `what` as failed unless `ok`.
+    fn that(borrow mut this, ok: bool, what: StringView) {
+        if (ok) {
+            return;
+        }
+        if (this.count > 0) {
+            this.failed.append("; ")!;
+        }
+        this.failed.append(what)!;
+        this.count += 1;
+    }
+
+    /// Notes `what` as failed unless `r` failed with the error named `expected` (see `errorName`).
+    fn fails<T>(borrow mut this, r: Result<T, RedisError>, expected: StringView, what: StringView) {
+        match (r) {
+            Ok(_) => { this.that(false, what); }
+            Err(e) => {
+                let name = errorName(e);
+                if (name.view() != expected) {
+                    var message = String.create();
+                    message.format("{} (got {})", what, name.view())!;
+                    this.that(false, message.view());
+                }
+            }
+        }
+    }
+
+    /// The scenario's outcome and what it noted, as the test's result.
+    fn result(borrow this, outcome: Result<void, RedisError>) -> Result<void, TestFailure> {
+        match (outcome) {
+            Ok() => {}
+            Err(e) => {
+                var message = String.create();
+                let name = errorName(e);
+                message.format("unexpected error {}", name.view())!;
+                if (this.count > 0) {
+                    message.append("; ")!;
+                    message.append(this.failed.view())!;
+                }
+                return Check.fail(message.view());
+            }
+        }
+        if (this.count > 0) {
+            return Check.fail(this.failed.view());
+        }
+        return Ok();
+    }
+}
+
+/// `Server:WRONGTYPE`, `Auth:WRONGPASS`, `Timeout`, …: an error's variant, with the kind of an error reply.
+fn errorName(e: RedisError) -> String {
+    var name = String.create();
+    match (e) {
+        RedisError.Server(kind) => { name.format("Server:{}", RedisErrors.kindName(kind))!; }
+        RedisError.Auth(kind) => { name.format("Auth:{}", RedisErrors.kindName(kind))!; }
+        RedisError.Io(_) => { name.append("Io")!; }
+        RedisError.Tls(_) => { name.append("Tls")!; }
+        RedisError.OutOfMemory => { name.append("OutOfMemory")!; }
+        RedisError.Timeout => { name.append("Timeout")!; }
+        RedisError.Protocol => { name.append("Protocol")!; }
+        RedisError.UnexpectedReply => { name.append("UnexpectedReply")!; }
+        RedisError.NotText => { name.append("NotText")!; }
+        RedisError.Closed => { name.append("Closed")!; }
+        RedisError.Broken => { name.append("Broken")!; }
+        RedisError.Config => { name.append("Config")!; }
+        RedisError.TooLarge => { name.append("TooLarge")!; }
+        RedisError.TransactionAborted => { name.append("TransactionAborted")!; }
+    }
+    return name;
+}
+
+/// Whether `actual` is the text `expected`.
+fn isText(actual: borrow (String?), expected: StringView) -> bool {
+    match (actual) {
+        Some(s) => { return s.view() == expected; }
+        null => { return false; }
+    }
+}
+
+/// Whether `value` is a bulk or simple string with the text `expected`.
+fn valueIs(value: borrow RedisValue, expected: StringView) -> bool {
+    match (value.text()) {
+        Some(t) => { return t == expected; }
+        null => { return false; }
+    }
+}
