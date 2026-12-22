@@ -84,6 +84,19 @@ let released = await c.runScript(release, ["lock:report"][..], ["token-1"][..])?
   `idleLimit(ms)` (a minute by default) is checked with `PING` when next taken and replaced if that fails, so the
   pool recovers from a restarted server. A cancelled or failed `acquire` gives its slot back. `lease.discard()`
   drops the connection explicitly.
+- **Cluster.** `RedisConfig.cluster(["redis://10.0.0.1:7000", "redis://10.0.0.2:7000"][..])?` makes connections and
+  pools for a Redis Cluster, through any of its nodes; the same commands work on them. A connection keeps the map of
+  hash slots and at most one session with each node, opened when first needed, sends each command to its key's node,
+  and follows `MOVED`, `ASK`, `TRYAGAIN` and a failover's `READONLY`. `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` and
+  `TOUCH` over several slots are divided (and so aren't atomic); `FLUSHDB`, `DBSIZE`, `KEYS` and `SCRIPT LOAD` go to
+  every primary; `RedisScan` walks each. A pipeline is divided between the nodes, one node after another. A
+  `transaction` needs its keys in one slot (`{user:1}:name`; `RedisCluster.slotOf(key)`). Other commands over several
+  slots fail with `CROSSSLOT`, and those that need one server's session (`MULTI`, `WATCH`, `SELECT`, `CLIENT SETNAME`,
+  a raw `SCAN`) with `ERR`. A command whose session was lost partway may have run, so it fails and isn't sent again;
+  the next one reads the map anew. Replicas are never read from.
+- **Sentinel.** `RedisConfig.sentinel("mymaster", ["redis://10.0.0.1:26379"][..])?` asks the Sentinels for the primary
+  at each connect, and checks its `ROLE`. The URLs' credentials and TLS are the Sentinels'; set the primary's on the
+  result. A connection that got `READONLY` isn't reused, so a pool finds the new primary after a failover.
 - **Errors.** `RedisError` is `Io`, `Tls`, `OutOfMemory`, `Server(kind)`, `Auth(kind)`, `Timeout`, `Protocol`,
   `UnexpectedReply`, `NotText`, `Closed`, `Broken`, `Config`, `TooLarge` or `TransactionAborted`. `ServerErrorKind`
   names the first word of an error reply: `WRONGTYPE`, `NOSCRIPT`, `NOAUTH`, `WRONGPASS`, `NOPERM`, `BUSY`,
@@ -95,7 +108,9 @@ let released = await c.runScript(release, ["lock:report"][..], ["token-1"][..])?
 
 ## Not yet
 
-- Redis Cluster: `MOVED` and `ASK` are reported as `Server(Redirect)`, not followed. Sentinel.
+- Reading from a cluster's replicas, and sending a pipeline's parts to several nodes at once.
+- Cluster and Sentinel were tested against fake nodes (`tests/fake_cluster.cee`), never against a real cluster or a
+  real Sentinel.
 - Sharded pub/sub (`SSUBSCRIBE`) messages arrive as messages, but `ssubscribe` has no helper.
 - Retrying a command on a pooled connection the server closed while it sat idle for less than `idleLimit`: that
   command fails (`Closed` or `Io`) and the next lease opens a fresh connection.

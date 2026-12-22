@@ -1,0 +1,900 @@
+// Redis Cluster (https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/): which node a command
+// goes to, and following the nodes' redirections.
+//
+// A cluster's keys are divided into 16384 slots, each served by one primary. A `RedisConnection` to a cluster has no
+// socket of its own: it keeps the map from slot to node and at most one session with each node, opened when a command
+// first needs it. A command goes to the node of its keys' slot. When the map is out of date the node answers `MOVED`,
+// which corrects it, or `ASK`, which sends one command elsewhere while a slot moves.
+
+/// The number of hash slots.
+const SLOTS: usize = 16384;
+/// In the slot map: no node is known to serve the slot.
+const NOBODY: u16 = 0xFFFF;
+/// The most times one command is sent, following redirections and waiting for a slot to settle.
+const MAX_TRIES: u32 = 8;
+/// A session unused for longer than this, in milliseconds, is checked with `PING` before a command goes on it.
+const LINK_IDLE_MILLIS: i64 = 60 * 1000;
+
+/// A server's host and port.
+struct RedisAddress {
+    host: String;
+    port: u16;
+}
+
+fn addressOf(host: StringView, port: u16) -> Result<RedisAddress, RedisError> {
+    var address = RedisAddress { host: String.create(), port: port };
+    allocated(address.host.append(host))?;
+    return Ok(address);
+}
+
+/// The hash slots of Redis Cluster.
+public struct RedisCluster {
+    /// The slot of `key`, 0 to 16383: `CLUSTER KEYSLOT`. A key with a hash tag, `{user:1}:name`, hashes only what is
+    /// between the first `{` and the next `}`, unless that is empty, so that keys with one tag share a node.
+    public fn slotOf(key: Slice<u8>) -> u16 {
+        var hashed = key;
+        match (key.indexOfByte('{')) {
+            Some(open) => {
+                match (key[open + 1..].indexOfByte('}')) {
+                    Some(length) => {
+                        if (length > 0) {
+                            hashed = key[open + 1..open + 1 + length];
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        return crc16(hashed) & 16383;
+    }
+}
+
+/// CRC-16/XMODEM.
+fn crc16(bytes: Slice<u8>) -> u16 {
+    var crc: u32 = 0;
+    for (b in bytes) {
+        crc = crc ^ ((b as u32) << 8);
+        for (_ in 0..8) {
+            crc = if ((crc & 0x8000) != 0) ((crc << 1) ^ 0x1021) & 0xFFFF else (crc << 1) & 0xFFFF;
+        }
+    }
+    return truncate<u16>(crc);
+}
+
+// ---- Where a command goes ----
+
+/// How the replies of a command that runs on several nodes make one.
+enum Merge {
+    /// `OK` when every node says so.
+    First,
+    /// The counts' sum.
+    Sum,
+    /// One array of every node's elements.
+    Join,
+}
+
+enum Route {
+    /// Any node can answer.
+    Any,
+    /// The node of this slot.
+    Slot(u16),
+    /// Every primary.
+    Primaries(Merge),
+    /// One command for each slot its keys are in.
+    Split(Merge),
+    /// Its keys are in several slots, and it can't be divided.
+    CrossSlot,
+    /// It needs a session with one server.
+    Refused,
+}
+
+/// Which of a command's arguments are keys: from `first`, every `step`th, before `end`.
+struct KeyRange {
+    first: usize;
+    end: usize;
+    step: usize;
+}
+
+fn oneOf(cmd: borrow RedisCommand, names: Slice<StringView>) -> bool {
+    for (n in names) {
+        if (cmd.named(n)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The keys after a count of them in argument `at`.
+fn countedKeys(cmd: borrow RedisCommand, args: Slice<ArgumentAt>, at: usize) -> KeyRange {
+    let none = KeyRange { first: 0, end: 0, step: 1 };
+    if (at >= args.length) {
+        return none;
+    }
+    let n = cmd.argument(args[at]).parseInt<u32>() ?? { return none; };
+    let end = at + 1 + (n as usize);
+    return KeyRange { first: at + 1, end: if (end < args.length) end else args.length, step: 1 };
+}
+
+/// Where `cmd`'s keys are; an empty range when it has none. An unknown command's key is its first argument, as nearly
+/// every command's is.
+fn keysOf(cmd: borrow RedisCommand, args: Slice<ArgumentAt>) -> KeyRange {
+    let count = args.length;
+    let none = KeyRange { first: 0, end: 0, step: 1 };
+    if (count < 2 || oneOf(
+        cmd,
+        [
+            "PING", "ECHO", "TIME", "INFO", "CONFIG", "CLUSTER", "COMMAND", "LASTSAVE", "SCRIPT", "FUNCTION", "ACL",
+            "CLIENT", "LATENCY", "SLOWLOG", "PUBLISH", "PUBSUB", "WAIT", "WAITAOF", "RANDOMKEY", "MODULE", "KEYS",
+            "FLUSHDB", "FLUSHALL", "BGSAVE", "BGREWRITEAOF", "SAVE", "ROLE",
+        ][..],
+    )) {
+        return none;
+    }
+    if (oneOf(cmd, ["EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO", "BLMPOP", "BZMPOP"][..])) {
+        return countedKeys(cmd, args, 2);
+    }
+    if (oneOf(cmd, ["ZUNION", "ZINTER", "ZDIFF", "SINTERCARD", "ZINTERCARD", "LMPOP", "ZMPOP"][..])) {
+        return countedKeys(cmd, args, 1);
+    }
+    if (oneOf(cmd, ["BLPOP", "BRPOP", "BZPOPMIN", "BZPOPMAX"][..])) {
+        return KeyRange { first: 1, end: count - 1, step: 1 };
+    }
+    if (oneOf(
+        cmd,
+        [
+            "MGET", "DEL", "UNLINK", "EXISTS", "TOUCH", "SINTER", "SUNION", "SDIFF", "SINTERSTORE", "SUNIONSTORE",
+            "SDIFFSTORE", "PFCOUNT", "PFMERGE",
+        ][..],
+    )) {
+        return KeyRange { first: 1, end: count, step: 1 };
+    }
+    if (oneOf(cmd, ["MSET", "MSETNX"][..])) {
+        return KeyRange { first: 1, end: count, step: 2 };
+    }
+    if (oneOf(
+        cmd,
+        [
+            "RENAME", "RENAMENX", "COPY", "SMOVE", "LMOVE", "RPOPLPUSH", "BLMOVE", "BRPOPLPUSH", "GEOSEARCHSTORE",
+            "ZRANGESTORE", "LCS",
+        ][..],
+    )) {
+        return KeyRange { first: 1, end: if (count < 3) count else 3, step: 1 };
+    }
+    if (oneOf(cmd, ["OBJECT", "MEMORY", "XGROUP", "XINFO", "DEBUG"][..])) {
+        return KeyRange { first: 2, end: if (count < 3) 2 else 3, step: 1 };
+    }
+    if (cmd.named("BITOP")) {
+        return KeyRange { first: 2, end: count, step: 1 };
+    }
+    if (oneOf(cmd, ["XREAD", "XREADGROUP"][..])) {
+        // `STREAMS key… id…`: the first half of what follows.
+        for (i in 1..count) {
+            if (sameUpper(cmd.argument(args[i]), "STREAMS")) {
+                return KeyRange { first: i + 1, end: i + 1 + (count - i - 1) / 2, step: 1 };
+            }
+        }
+        return none;
+    }
+    // `ZUNIONSTORE destination numkeys key…` and its kin too: the server refuses sources in other slots.
+    return KeyRange { first: 1, end: 2, step: 1 };
+}
+
+/// The slot of the keys in `keys`: `null` when they are in several.
+fn sharedSlot(cmd: borrow RedisCommand, args: Slice<ArgumentAt>, keys: KeyRange) -> u16? {
+    let slot = RedisCluster.slotOf(cmd.argument(args[keys.first]));
+    var at = keys.first + keys.step;
+    while (at < keys.end) {
+        if (RedisCluster.slotOf(cmd.argument(args[at])) != slot) {
+            return null;
+        }
+        at += keys.step;
+    }
+    return Some(slot);
+}
+
+fn routeOf(cmd: borrow RedisCommand, args: Slice<ArgumentAt>) -> Route {
+    if (changesSession(cmd) || cmd.named("SCAN") || cmd.named("ASKING")) {
+        return Route.Refused;
+    }
+    if (oneOf(cmd, ["FLUSHDB", "FLUSHALL"][..])) {
+        return Route.Primaries(Merge.First);
+    }
+    if (cmd.named("SCRIPT") && (cmd.secondIs("LOAD") || cmd.secondIs("FLUSH"))) {
+        return Route.Primaries(Merge.First);
+    }
+    if (cmd.named("DBSIZE")) {
+        return Route.Primaries(Merge.Sum);
+    }
+    if (cmd.named("KEYS")) {
+        return Route.Primaries(Merge.Join);
+    }
+    let keys = keysOf(cmd, args);
+    if (keys.first >= keys.end) {
+        return Route.Any;
+    }
+    match (sharedSlot(cmd, args, keys)) {
+        Some(slot) => { return Route.Slot(slot); }
+        null => {}
+    }
+    if (cmd.named("MGET")) {
+        return Route.Split(Merge.Join);
+    }
+    if (oneOf(cmd, ["DEL", "UNLINK", "EXISTS", "TOUCH"][..])) {
+        return Route.Split(Merge.Sum);
+    }
+    if (cmd.named("MSET") && args.length % 2 == 1) {
+        return Route.Split(Merge.First);
+    }
+    return Route.CrossSlot;
+}
+
+/// An error reply made here, worded as a server would.
+fn errorReply(message: StringView) -> Result<RedisValue, RedisError> {
+    var bytes = Vector<u8>.create();
+    allocated(bytes.extend(message.bytes()))?;
+    return Ok(RedisValue.Error(bytes));
+}
+
+const CROSS_SLOT: StringView = "CROSSSLOT Keys in request don't hash to the same slot";
+const ONE_SERVER: StringView = "ERR the command needs a connection to one server, and this one is to a cluster";
+
+// ---- Redirections ----
+
+/// What a node's error reply says about where the command should go.
+enum Redirection {
+    /// The slot is served elsewhere from now on.
+    Moved(u16, RedisAddress),
+    /// This command alone goes elsewhere, after `ASKING`.
+    Ask(RedisAddress),
+}
+
+/// Reads `MOVED slot host:port` or `ASK slot host:port`; `null` for any other error. An empty host is that of the node
+/// that answered, `from`.
+fn redirectionOf(message: Slice<u8>, from: StringView) -> Result<Redirection?, RedisError> {
+    let text = StringView.fromUtf8(message) ?? { return Ok(null); };
+    let moved = text.startsWith("MOVED ");
+    if (!moved && !text.startsWith("ASK ")) {
+        return Ok(null);
+    }
+    var words = text.split(" ");
+    let _ = words.next();
+    let slotText = words.next() ?? { return Ok(null); };
+    let slot = slotText.parseInt<u16>() ?? { return Ok(null); };
+    let target = words.next() ?? { return Ok(null); };
+    // The port follows the last colon: an IPv6 host has colons of its own.
+    let colon = target.lastIndexOf(":") ?? { return Ok(null); };
+    let port = target[colon + 1..].parseInt<u16>() ?? { return Ok(null); };
+    if (slot as usize >= SLOTS || port == 0) {
+        return Ok(null);
+    }
+    let address = addressOf(if (colon == 0) from else target[0..colon], port)?;
+    return Ok(Some(if (moved) Redirection.Moved(slot, address) else Redirection.Ask(address)));
+}
+
+// ---- The cluster ----
+
+/// A node, and the session with it if one is open.
+struct ClusterNode {
+    address: RedisAddress;
+    /// Whether the slot map names it: a primary.
+    primary: bool;
+    /// At most one session.
+    link: Vector<RedisConnection>;
+    used: i64;
+}
+
+/// What a connection to a cluster knows: its nodes and which of them serves each slot.
+struct ClusterState {
+    settings: RedisConfig;
+    nodes: Vector<ClusterNode>;
+    /// For each slot, an index in `nodes`, or `NOBODY`.
+    owners: Vector<u16>;
+    /// The map was found wrong, or a node was lost: read it again before the next command.
+    stale: bool;
+    /// Where the next command that any node can answer goes.
+    turn: usize;
+}
+
+impl ClusterState {
+    /// Reads the cluster's map from the first of `config`'s nodes that answers.
+    async fn connect(config: borrow RedisConfig) -> Result<ClusterState, RedisError> {
+        var state = ClusterState {
+            settings: config.clone()?,
+            nodes: Vector<ClusterNode>.create(),
+            owners: Vector<u16>.create(),
+            stale: true,
+            turn: 0,
+        };
+        allocated(state.owners.resize(SLOTS, NOBODY))?;
+        await state.refresh()?;
+        return Ok(state);
+    }
+
+    /// The index of the node at `host`:`port`, added when it is new.
+    fn nodeAt(borrow mut this, host: StringView, port: u16) -> Result<usize, RedisError> {
+        for (i in 0..this.nodes.length) {
+            if (this.nodes[i].address.port == port && this.nodes[i].address.host.view() == host) {
+                return Ok(i);
+            }
+        }
+        let node = ClusterNode {
+            address: addressOf(host, port)?,
+            primary: false,
+            link: Vector<RedisConnection>.create(),
+            used: 0,
+        };
+        allocated(this.nodes.push(node))?;
+        return Ok(this.nodes.length - 1);
+    }
+
+    /// Opens a session with node `at` unless a usable one is open.
+    async fn open(borrow mut this, at: usize) -> Result<void, RedisError> {
+        let now = Clock.unixMillis();
+        if (this.nodes[at].link.length > 0) {
+            // A session whose exchange was cancelled or timed out is out of step.
+            var usable = this.nodes[at].link[0].isReady();
+            if (usable && now - this.nodes[at].used > LINK_IDLE_MILLIS) {
+                let ping = RedisCommand.create("PING")?;
+                usable = match (await this.nodes[at].link[0].rawHere(ping, this.settings.connectMillisecond())) {
+                    Ok(_) => true,
+                    Err(_) => false,
+                };
+            }
+            if (!usable) {
+                this.nodes[at].link.clear();
+            }
+        }
+        if (this.nodes[at].link.length == 0) {
+            var config = this.settings.clone()?;
+            config.setAddress(this.nodes[at].address.host.view(), this.nodes[at].address.port)?;
+            let session = await RedisConnection.connectHere(config)?;
+            allocated(this.nodes[at].link.push(session))?;
+        }
+        this.nodes[at].used = now;
+        return Ok();
+    }
+
+    /// Drops the session with node `at`, and has the map read again: the node may have failed over.
+    fn lose(borrow mut this, at: usize) {
+        this.nodes[at].link.clear();
+        this.stale = true;
+    }
+
+    /// Reads the slot map: from the nodes known, then from those the configuration names.
+    async fn refresh(borrow mut this) -> Result<void, RedisError> {
+        for (i in 0..this.settings.seedCount()) {
+            let seed = this.settings.seedAt(i)?;
+            this.nodeAt(seed.host.view(), seed.port)?;
+        }
+        // The nodes with an open session first: one that is down costs a connect timeout.
+        var order = Vector<usize>.create();
+        for (open in [true, false]) {
+            for (i in 0..this.nodes.length) {
+                if ((this.nodes[i].link.length > 0) == open) {
+                    allocated(order.push(i))?;
+                }
+            }
+        }
+        var failure = RedisError.Closed;
+        for (i in order.view()) {
+            match (await this.readMap(i)) {
+                Ok() => { return Ok(); }
+                Err(RedisError.OutOfMemory) => { return Err(RedisError.OutOfMemory); }
+                Err(RedisError.Io(AsyncError.Cancelled)) => { return Err(RedisError.Io(AsyncError.Cancelled)); }
+                Err(e) => {
+                    this.nodes[i].link.clear();
+                    failure = e;
+                }
+            }
+        }
+        return Err(failure);
+    }
+
+    /// Asks node `at` for the map (`CLUSTER SLOTS`), and forgets the nodes that are no longer in it.
+    async fn readMap(borrow mut this, at: usize) -> Result<void, RedisError> {
+        await this.open(at)?;
+        let ask = RedisCommand.of(["CLUSTER", "SLOTS"][..])?;
+        let reply = await this.nodes[at].link[0].rawHere(ask, this.settings.connectMillisecond())?;
+        if (reply.isError()) {
+            return Err(RedisError.Server(RedisErrors.kindOf(reply.bytes()!)));
+        }
+        let ranges = reply.items() ?? { return Err(RedisError.UnexpectedReply); };
+        if (ranges.length == 0) {
+            return Err(RedisError.Server(ServerErrorKind.Unavailable)); // a node that has not joined yet
+        }
+        let answered = addressOf(this.nodes[at].address.host.view(), this.nodes[at].address.port)?;
+        for (i in 0..this.nodes.length) {
+            this.nodes[i].primary = false;
+        }
+        for (s in 0..SLOTS) {
+            this.owners[s] = NOBODY;
+        }
+        for (range in ranges) {
+            // `[first, last, [host, port, id, …], replica…]`
+            let parts = range.items() ?? { return Err(RedisError.UnexpectedReply); };
+            if (parts.length < 3) {
+                return Err(RedisError.UnexpectedReply);
+            }
+            let first = slotNumber(parts[0].integer())?;
+            let last = slotNumber(parts[1].integer())?;
+            let node = parts[2].items() ?? { return Err(RedisError.UnexpectedReply); };
+            if (node.length < 2) {
+                return Err(RedisError.UnexpectedReply);
+            }
+            // A node that doesn't know its own address gives a null or empty one: the address it was reached at.
+            let named = node[0].text() ?? "";
+            let host = if (named.length == 0 || named == "?") answered.host.view() else named;
+            let port = checkedTruncate<u16>(node[1].integer() ?? 0) ?? { return Err(RedisError.UnexpectedReply); };
+            let owner = this.nodeAt(host, port)?;
+            this.nodes[owner].primary = true;
+            for (s in first..last + 1) {
+                this.owners[s] = truncate<u16>(owner);
+            }
+        }
+        // Nodes that serve nothing now, such as a primary that became a replica, are forgotten.
+        var kept = Vector<ClusterNode>.create();
+        var places = Vector<u16>.create();
+        for (node in this.nodes.drain()) {
+            allocated(places.push(truncate<u16>(kept.length)))?;
+            if (node.primary) {
+                allocated(kept.push(node))?;
+            }
+        }
+        this.nodes = kept;
+        for (s in 0..SLOTS) {
+            if (this.owners[s] != NOBODY) {
+                this.owners[s] = places[this.owners[s] as usize];
+            }
+        }
+        this.stale = false;
+        return Ok();
+    }
+
+    async fn settle(borrow mut this) -> Result<void, RedisError> {
+        if (this.stale) {
+            await this.refresh()?;
+        }
+        return Ok();
+    }
+
+    /// The node of `slot`, or for `null` the next primary in turn.
+    fn choose(borrow mut this, slot: u16?) -> usize? {
+        match (slot) {
+            Some(s) => {
+                let owner = this.owners[s as usize];
+                return if (owner == NOBODY) null else Some(owner as usize);
+            }
+            null => {}
+        }
+        for (_ in 0..this.nodes.length) {
+            this.turn = (this.turn + 1) % this.nodes.length;
+            if (this.nodes[this.turn].primary) {
+                return Some(this.turn);
+            }
+        }
+        return null;
+    }
+
+    /// Runs `cmd` and gives its reply, an error reply included.
+    async fn run(borrow mut this, cmd: borrow RedisCommand, ms: u64) -> Result<RedisValue, RedisError> {
+        let args = cmd.arguments()?;
+        match (routeOf(cmd, args.view())) {
+            Route.Refused => { return errorReply(ONE_SERVER); }
+            Route.CrossSlot => { return errorReply(CROSS_SLOT); }
+            Route.Any => { return await this.send(cmd, null, ms); }
+            Route.Slot(slot) => { return await this.send(cmd, Some(slot), ms); }
+            Route.Primaries(merge) => { return await this.sendEverywhere(cmd, merge, ms); }
+            Route.Split(merge) => { return await this.sendSplit(cmd, args.view(), merge, ms); }
+        }
+    }
+
+    /// Sends `cmd` to the node of `slot`, following redirections. A command whose session failed partway may have
+    /// run, so it isn't sent again; one that could not be sent, or that a node refused to run, is.
+    async fn send(borrow mut this, cmd: borrow RedisCommand, slot: u16?, ms: u64) -> Result<RedisValue, RedisError> {
+        // Where a redirection sent the command, and whether it was `ASK`.
+        var target: usize? = null;
+        var asking = false;
+        var last = RedisValue.Null;
+        for (attempt in 0u32..MAX_TRIES) {
+            if (target.isNull()) {
+                await this.settle()?;
+            }
+            let at = target ?? (this.choose(slot) ?? {
+                this.stale = true;
+                return errorReply("CLUSTERDOWN Hash slot not served");
+            });
+            target = null;
+            match (await this.open(at)) {
+                Ok() => {}
+                Err(e) => {
+                    if (!mayRetryConnect(e) || attempt >= 2) {
+                        return Err(e);
+                    }
+                    // Nothing was sent: the node may have been replaced.
+                    this.lose(at);
+                    asking = false;
+                    await pause(attempt)?;
+                    continue;
+                }
+            }
+            if (asking) {
+                asking = false;
+                let ask = RedisCommand.create("ASKING")?;
+                await this.follow(ask, at, ms)?;
+            }
+            let reply = await this.follow(cmd, at, ms)?;
+            if (!reply.isError()) {
+                return Ok(reply);
+            }
+            match (redirectionOf(reply.bytes()!, this.nodes[at].address.host.view())?) {
+                Some(Redirection.Moved(movedSlot, address)) => {
+                    let owner = this.nodeAt(address.host.view(), address.port)?;
+                    this.nodes[owner].primary = true;
+                    this.owners[movedSlot as usize] = truncate<u16>(owner);
+                    // The command follows at once; the rest of the map is read before the next one.
+                    this.stale = true;
+                    target = Some(owner);
+                    last = reply;
+                    continue;
+                }
+                Some(Redirection.Ask(address)) => {
+                    target = Some(this.nodeAt(address.host.view(), address.port)?);
+                    asking = true;
+                    last = reply;
+                    continue;
+                }
+                null => {}
+            }
+            if (!isRetryable(borrow reply)) {
+                return Ok(reply);
+            }
+            // The slot is moving, the cluster is electing, or the node was demoted: none ran the command.
+            this.stale = true;
+            last = reply;
+            await pause(attempt)?;
+        }
+        return Ok(last);
+    }
+
+    /// Sends `cmd` to node `at`, once.
+    async fn follow(borrow mut this, cmd: borrow RedisCommand, at: usize, ms: u64) -> Result<RedisValue, RedisError> {
+        await this.open(at)?;
+        match (await this.nodes[at].link[0].rawHere(cmd, ms)) {
+            Ok(reply) => { return Ok(reply); }
+            Err(e) => {
+                this.lose(at);
+                return Err(e);
+            }
+        }
+    }
+
+    /// Sends `cmd` to every primary, and makes one reply of theirs. The first error reply is the reply.
+    async fn sendEverywhere(
+        borrow mut this,
+        cmd: borrow RedisCommand,
+        merge: Merge,
+        ms: u64,
+    ) -> Result<RedisValue, RedisError> {
+        await this.settle()?;
+        var replies = Vector<RedisValue>.create();
+        for (i in 0..this.nodes.length) {
+            if (this.nodes[i].primary) {
+                let reply = await this.follow(cmd, i, ms)?;
+                if (reply.isError()) {
+                    return Ok(reply);
+                }
+                allocated(replies.push(reply))?;
+            }
+        }
+        return merged(replies, merge);
+    }
+
+    /// Divides `cmd` by its keys' slots, runs the parts, and makes one reply of theirs. The parts don't run together:
+    /// an `MSET` over several slots isn't atomic.
+    async fn sendSplit(
+        borrow mut this,
+        cmd: borrow RedisCommand,
+        args: Slice<ArgumentAt>,
+        merge: Merge,
+        ms: u64,
+    ) -> Result<RedisValue, RedisError> {
+        let keys = keysOf(cmd, args);
+        var slots = Vector<u16>.create();
+        var parts = Vector<RedisCommand>.create();
+        // For each key, the part it went to.
+        var homes = Vector<usize>.create();
+        var at = keys.first;
+        while (at < keys.end) {
+            let slot = RedisCluster.slotOf(cmd.argument(args[at]));
+            var home = slots.length;
+            for (i in 0..slots.length) {
+                if (slots[i] == slot) {
+                    home = i;
+                    break;
+                }
+            }
+            if (home == slots.length) {
+                var part = RedisCommand.empty();
+                part.bytes(cmd.name())?;
+                allocated(slots.push(slot))?;
+                allocated(parts.push(part))?;
+            }
+            for (k in at..at + keys.step) {
+                parts[home].bytes(cmd.argument(args[k]))?;
+            }
+            allocated(homes.push(home))?;
+            at += keys.step;
+        }
+        var replies = await this.sendMany(parts.view(), ms)?;
+        for (i in 0..replies.length) {
+            if (replies[i].isError()) {
+                return Ok(replies.swapRemove(i));
+            }
+        }
+        if (!(merge is Merge.Join)) {
+            return merged(replies, merge);
+        }
+        // `MGET`: the values in the order of the keys. Each part's are in the order its keys were added.
+        var lists = Vector<Vector<RedisValue>>.create();
+        for (reply in replies.drain()) {
+            var items = reply.intoItems() ?? { return Err(RedisError.UnexpectedReply); };
+            var backwards = Vector<RedisValue>.create();
+            while (items.length > 0) {
+                allocated(backwards.push(items.pop()!))?;
+            }
+            allocated(lists.push(backwards))?;
+        }
+        var out = Vector<RedisValue>.create();
+        for (home in homes.view()) {
+            let value = lists[home].pop() ?? { return Err(RedisError.UnexpectedReply); };
+            allocated(out.push(value))?;
+        }
+        return Ok(RedisValue.Array(out));
+    }
+
+    /// Runs `commands`, sending each node its share in one write, and gives their replies in order. Commands on one
+    /// slot run in order. One that was redirected, or that needs several nodes, runs by itself.
+    async fn sendMany(
+        borrow mut this,
+        commands: Slice<RedisCommand>,
+        ms: u64,
+    ) -> Result<Vector<RedisValue>, RedisError> {
+        await this.settle()?;
+        var replies = Vector<RedisValue>.create();
+        // The node of each command; `alone` stands for none.
+        let alone = this.nodes.length;
+        var homes = Vector<usize>.create();
+        for (cmd in commands) {
+            let args = cmd.arguments()?;
+            let home = match (routeOf(cmd, args.view())) {
+                Route.Slot(slot) => this.choose(Some(slot)) ?? alone,
+                Route.Any => this.choose(null) ?? alone,
+                _ => alone,
+            };
+            allocated(homes.push(home))?;
+            allocated(replies.push(RedisValue.Null))?;
+        }
+        var again = Vector<bool>.create();
+        allocated(again.resize(commands.length, false))?;
+        for (n in 0..alone) {
+            var batch = Vector<u8>.create();
+            var members = Vector<usize>.create();
+            for (i in 0..commands.length) {
+                if (homes[i] == n) {
+                    allocated(commands[i].encodeInto(mut batch))?;
+                    allocated(members.push(i))?;
+                }
+            }
+            if (members.length == 0) {
+                continue;
+            }
+            match (await this.open(n)) {
+                Ok() => {}
+                Err(e) => {
+                    if (!mayRetryConnect(e)) {
+                        return Err(e);
+                    }
+                    // Nothing was sent to it: `send` finds the node that took its place.
+                    this.lose(n);
+                    for (i in members.view()) {
+                        again[i] = true;
+                    }
+                    continue;
+                }
+            }
+            var got = match (await this.nodes[n].link[0].batchHere(batch.view(), members.length, ms)) {
+                Ok(r) => r,
+                Err(e) => {
+                    this.lose(n);
+                    return Err(e);
+                }
+            };
+            var m = members.length;
+            while (m > 0) {
+                m -= 1;
+                let reply = got.pop() ?? { return Err(RedisError.UnexpectedReply); };
+                again[members[m]] = isRedirected(borrow reply) || isRetryable(borrow reply);
+                replies[members[m]] = reply;
+            }
+        }
+        for (i in 0..commands.length) {
+            if (homes[i] == alone || again[i]) {
+                replies[i] = await this.runAlone(borrow commands[i], ms)?;
+            }
+        }
+        return Ok(replies);
+    }
+
+    /// One command of a pipeline by itself.
+    async fn runAlone(borrow mut this, cmd: borrow RedisCommand, ms: u64) -> Result<RedisValue, RedisError> {
+        let args = cmd.arguments()?;
+        match (routeOf(cmd, args.view())) {
+            Route.Refused => { return errorReply(ONE_SERVER); }
+            Route.Any => { return await this.send(cmd, null, ms); }
+            Route.Slot(slot) => { return await this.send(cmd, Some(slot), ms); }
+            Route.Primaries(merge) => { return await this.sendEverywhere(cmd, merge, ms); }
+            _ => { return errorReply(CROSS_SLOT); }
+        }
+    }
+
+    /// Runs `pipeline` as a transaction on the node of its keys' slot. An error reply's message goes to `message`.
+    async fn transaction(
+        borrow mut this,
+        pipeline: borrow RedisPipeline,
+        ms: u64,
+        message: borrow mut Vector<u8>,
+    ) -> Result<Vector<RedisValue>, RedisError> {
+        let commands = pipeline.commands()?;
+        let slot = this.transactionSlot(commands.view())? ?? {
+            message.clear();
+            allocated(message.extend(CROSS_SLOT.bytes()))?;
+            return Err(RedisError.Server(ServerErrorKind.Other));
+        };
+        for (attempt in 0u32..MAX_TRIES) {
+            await this.settle()?;
+            let at = this.choose(Some(slot)) ?? {
+                this.stale = true;
+                message.clear();
+                allocated(message.extend("CLUSTERDOWN Hash slot not served".bytes()))?;
+                return Err(RedisError.Server(ServerErrorKind.Unavailable));
+            };
+            await this.open(at)?;
+            var failure = RedisError.Closed;
+            match (await this.nodes[at].link[0].transactionHere(pipeline, ms)) {
+                Ok(replies) => { return Ok(replies); }
+                Err(e) => { failure = e; }
+            }
+            if (failure is RedisError.TransactionAborted) {
+                return Err(failure);
+            }
+            if (!(failure is RedisError.Server(_))) {
+                this.lose(at);
+                return Err(failure);
+            }
+            // Refused while queuing, so none of it ran: the slot is served elsewhere, or by nobody for the moment.
+            message.clear();
+            allocated(message.extend(this.nodes[at].link[0].lastError().bytes()))?;
+            let kind = RedisErrors.kindOf(message.view());
+            let passing = kind is ServerErrorKind.Redirect || kind is ServerErrorKind.Unavailable ||
+                kind is ServerErrorKind.ReadOnly;
+            if (!passing || attempt + 1 == MAX_TRIES) {
+                return Err(failure);
+            }
+            this.stale = true;
+            await pause(attempt)?;
+        }
+        return Err(RedisError.Closed);
+    }
+
+    /// Runs `cmd` on the node at `address`.
+    async fn runAt(
+        borrow mut this,
+        address: borrow RedisAddress,
+        cmd: borrow RedisCommand,
+        ms: u64,
+    ) -> Result<RedisValue, RedisError> {
+        let at = this.nodeAt(address.host.view(), address.port)?;
+        return await this.follow(cmd, at, ms);
+    }
+
+    /// The slot that every command of a transaction shares; `null` when they don't. One with no keys has slot 0.
+    fn transactionSlot(borrow this, commands: Slice<RedisCommand>) -> Result<u16?, RedisError> {
+        var shared: u16? = null;
+        for (cmd in commands) {
+            let args = cmd.arguments()?;
+            match (routeOf(cmd, args.view())) {
+                Route.Slot(slot) => {
+                    if (shared.isSome() && shared != Some(slot)) {
+                        return Ok(null);
+                    }
+                    shared = Some(slot);
+                }
+                Route.Any => {}
+                _ => { return Ok(null); }
+            }
+        }
+        return Ok(Some(shared ?? 0));
+    }
+
+    /// The primaries' addresses, for a `SCAN` of each.
+    async fn primaries(borrow mut this) -> Result<Vector<RedisAddress>, RedisError> {
+        await this.settle()?;
+        var out = Vector<RedisAddress>.create();
+        for (i in 0..this.nodes.length) {
+            if (this.nodes[i].primary) {
+                allocated(out.push(addressOf(this.nodes[i].address.host.view(), this.nodes[i].address.port)?))?;
+            }
+        }
+        return Ok(out);
+    }
+}
+
+fn slotNumber(n: i64?) -> Result<usize, RedisError> {
+    let value = n ?? { return Err(RedisError.UnexpectedReply); };
+    if (value < 0 || value >= 16384) {
+        return Err(RedisError.UnexpectedReply);
+    }
+    return Ok(truncate<usize>(value));
+}
+
+/// Whether a failed connect may succeed on the node that the map names next.
+fn mayRetryConnect(e: RedisError) -> bool => match (e) {
+    RedisError.Io(AsyncError.Cancelled) => false,
+    RedisError.Io(_) => true,
+    RedisError.Closed => true,
+    RedisError.Timeout => true,
+    _ => false,
+};
+
+fn isRedirected(reply: borrow RedisValue) -> bool =>
+    reply.isError() && RedisErrors.kindOf(reply.bytes()!) is ServerErrorKind.Redirect;
+
+/// Whether a node refused the command for a reason that passes: `TRYAGAIN`, `CLUSTERDOWN`, `MASTERDOWN`, or
+/// `READONLY` from a primary that was demoted.
+fn isRetryable(reply: borrow RedisValue) -> bool {
+    if (!reply.isError()) {
+        return false;
+    }
+    let kind = RedisErrors.kindOf(reply.bytes()!);
+    return kind is ServerErrorKind.Unavailable || kind is ServerErrorKind.ReadOnly;
+}
+
+/// Waits before attempt `attempt` + 2: 20 ms, doubling to 640.
+async fn pause(attempt: u32) -> Result<void, RedisError> {
+    let ms = 20u64 << (if (attempt < 5) attempt else 5);
+    match (await Timer.sleep(ms)) {
+        Ok(_) => { return Ok(); }
+        Err(e) => { return Err(RedisError.Io(e)); }
+    }
+}
+
+/// One reply from several.
+fn merged(replies: Vector<RedisValue>, merge: Merge) -> Result<RedisValue, RedisError> {
+    var all = replies;
+    match (merge) {
+        Merge.First => {
+            if (all.length == 0) {
+                return Err(RedisError.UnexpectedReply);
+            }
+            return Ok(all.swapRemove(0));
+        }
+        Merge.Sum => {
+            var sum: i64 = 0;
+            for (r in all.view()) {
+                sum += r.integer() ?? { return Err(RedisError.UnexpectedReply); };
+            }
+            return Ok(RedisValue.Integer(sum));
+        }
+        Merge.Join => {
+            var out = Vector<RedisValue>.create();
+            for (r in all.drain()) {
+                var items = r.intoItems() ?? { return Err(RedisError.UnexpectedReply); };
+                for (item in items.drain()) {
+                    allocated(out.push(item))?;
+                }
+            }
+            return Ok(RedisValue.Array(out));
+        }
+    }
+}

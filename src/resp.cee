@@ -378,6 +378,21 @@ public struct RedisCommand {
         return Ok(cmd);
     }
 
+    fn empty() -> RedisCommand => RedisCommand {
+        encoded: Vector<u8>.create(),
+        count: 0,
+        nameAt: 0,
+        nameLength: 0,
+        secondAt: 0,
+        secondLength: 0,
+    };
+
+    /// Where each part's bytes are, the name first.
+    fn arguments(borrow this) -> Result<Vector<ArgumentAt>, RedisError> => argumentsIn(this.encoded.view());
+
+    /// The bytes of the part at `at`.
+    fn argument(borrow this, at: ArgumentAt) -> Slice<u8> => this.encoded[at.start..at.end];
+
     /// A command made of `parts`, the name first: `RedisCommand.of(["CLIENT", "SETNAME", "worker"][..])`.
     public fn of(parts: Slice<StringView>) -> Result<RedisCommand, RedisError> {
         var cmd = RedisCommand {
@@ -462,6 +477,26 @@ public struct RedisCommand {
     }
 }
 
+/// Where one part of an encoded command is.
+struct ArgumentAt {
+    start: usize;
+    end: usize;
+}
+
+/// The parts of `encoded`, a run of `$length\r\nbytes\r\n` that this client wrote.
+fn argumentsIn(encoded: Slice<u8>) -> Result<Vector<ArgumentAt>, RedisError> {
+    var out = Vector<ArgumentAt>.create();
+    var at: usize = 0;
+    while (at < encoded.length) {
+        let lineEnd = lineEndAt(encoded, at + 1)? ?? { return Err(RedisError.Protocol); };
+        let size = checkedTruncate<usize>(lengthOf(encoded[at + 1..lineEnd])?) ?? { return Err(RedisError.Protocol); };
+        let start = lineEnd + 2;
+        allocated(out.push(ArgumentAt { start: start, end: start + size }))?;
+        at = start + size + 2;
+    }
+    return Ok(out);
+}
+
 /// Whether `n` is `upper` in any case.
 fn sameUpper(n: Slice<u8>, upper: StringView) -> bool {
     if (n.length != upper.length) {
@@ -487,12 +522,21 @@ public struct RedisPipeline {
     /// Whether a command changes the session (`SELECT`, `MULTI`, `CLIENT TRACKING`, …): a pool does not reuse a
     /// connection that ran it in a pipeline.
     private stateful: bool;
+    /// Where each command ends, for a cluster, which divides them between its nodes.
+    private ends: Vector<usize>;
 
-    public fn create() -> RedisPipeline => RedisPipeline { encoded: Vector<u8>.create(), count: 0, stateful: false };
+    public fn create() -> RedisPipeline => RedisPipeline {
+        encoded: Vector<u8>.create(),
+        count: 0,
+        stateful: false,
+        ends: Vector<usize>.create(),
+    };
 
     /// Adds a command.
     public fn add(borrow mut this, cmd: borrow RedisCommand) -> Result<void, RedisError> {
+        allocated(this.ends.reserve(1))?;
         allocated(cmd.encodeInto(mut this.encoded))?;
+        allocated(this.ends.push(this.encoded.length))?;
         this.count += 1;
         if (changesSession(cmd)) {
             this.stateful = true;
@@ -514,6 +558,27 @@ public struct RedisPipeline {
         this.encoded.clear();
         this.count = 0;
         this.stateful = false;
+        this.ends.clear();
+    }
+
+    /// The commands, one by one.
+    fn commands(borrow this) -> Result<Vector<RedisCommand>, RedisError> {
+        var out = Vector<RedisCommand>.create();
+        var start: usize = 0;
+        for (end in this.ends.view()) {
+            let encoded = this.encoded[start..end];
+            // After `*count\r\n`.
+            let head = lineEndAt(encoded, 1)? ?? { return Err(RedisError.Protocol); };
+            let body = encoded[head + 2..];
+            var cmd = RedisCommand.empty();
+            let parts = argumentsIn(body)?;
+            for (part in parts.view()) {
+                cmd.bytes(body[part.start..part.end])?;
+            }
+            allocated(out.push(cmd))?;
+            start = end;
+        }
+        return Ok(out);
     }
 
     fn bytes(borrow this) -> Slice<u8> => this.encoded.view();

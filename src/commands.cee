@@ -113,7 +113,8 @@ public struct RedisScript {
 
 /// The keys of a database, a page at a time (`SCAN`): walks the whole keyspace without blocking the server, as
 /// `KEYS` would. A key that exists for the whole walk is given at least once; one added or removed meanwhile may be
-/// given or not, and a key may be given twice.
+/// given or not, and a key may be given twice. On a cluster it walks one primary after another; a slot that moves
+/// between nodes during the walk may be missed or given twice.
 ///
 /// ```ceesafe
 /// var scan = RedisScan.matching("cache:*")?;
@@ -128,6 +129,8 @@ public struct RedisScan {
     private pattern: String;
     private hint: u64;
     private page: Vector<RedisValue>;
+    /// On a cluster, the primaries still to walk, the last one being walked.
+    private nodes: Vector<RedisAddress>;
 
     /// Every key.
     public fn create() -> RedisScan => RedisScan {
@@ -136,6 +139,7 @@ public struct RedisScan {
         pattern: String.create(),
         hint: 0,
         page: Vector<RedisValue>.create(),
+        nodes: Vector<RedisAddress>.create(),
     };
 
     /// The keys that match the glob-style `pattern` (`MATCH`).
@@ -158,7 +162,13 @@ public struct RedisScan {
                 return Ok(Some(textOf(value)?));
             }
             if (this.started && this.cursor == 0) {
-                return Ok(null);
+                if (this.nodes.length <= 1) {
+                    return Ok(null);
+                }
+                let _ = this.nodes.pop();
+            }
+            if (!this.started && connection.isCluster()) {
+                this.nodes = await connection.primaries()?;
             }
             var cmd = RedisCommand.create("SCAN")?;
             cmd.uint(this.cursor)?;
@@ -170,7 +180,8 @@ public struct RedisScan {
                 cmd.arg("COUNT")?;
                 cmd.uint(this.hint)?;
             }
-            let reply = await connection.command(cmd)?;
+            let reply = if (this.nodes.length == 0) await connection.command(cmd)?
+                else await connection.commandAt(borrow this.nodes[this.nodes.length - 1], cmd)?;
             var parts = reply.intoItems() ?? { return Err(RedisError.UnexpectedReply); };
             if (parts.length != 2) {
                 return Err(RedisError.UnexpectedReply);

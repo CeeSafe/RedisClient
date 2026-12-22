@@ -41,8 +41,25 @@ public struct RedisSubscriber {
     private channels: Vector<String>;
     private patterns: Vector<String>;
 
-    /// Connects with `config` for a subscriber.
+    /// Connects with `config` for a subscriber. On a cluster it is a session with the first of the configured nodes that
+    /// answers, as a cluster passes every message on to all its nodes.
     public async fn connect(config: borrow RedisConfig) -> Result<RedisSubscriber, RedisError> {
+        if (config.isCluster()) {
+            var failure = RedisError.Closed;
+            for (i in 0..config.seedCount()) {
+                let seed = config.seedAt(i)?;
+                var node = config.clone()?;
+                node.setAddress(seed.host.view(), seed.port)?;
+                match (await RedisConnection.connectHere(node)) {
+                    Ok(c) => { return Ok(RedisSubscriber.over(c)); }
+                    Err(RedisError.Io(AsyncError.Cancelled)) => {
+                        return Err(RedisError.Io(AsyncError.Cancelled));
+                    }
+                    Err(e) => { failure = e; }
+                }
+            }
+            return Err(failure);
+        }
         let connection = await RedisConnection.connect(config)?;
         return Ok(RedisSubscriber.over(connection));
     }
