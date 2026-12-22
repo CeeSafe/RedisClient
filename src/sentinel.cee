@@ -1,0 +1,78 @@
+// Redis Sentinel (https://redis.io/docs/latest/develop/reference/sentinel-clients/): finding a replicated service's
+// primary, and finding it again after a failover.
+
+/// Asks each of `config`'s Sentinels in turn where the primary is, and connects to the first that says it is one. A
+/// Sentinel that doesn't answer, or that names a server that doesn't, gets its share of the connect timeout only, so
+/// that the next one is asked.
+async fn connectToPrimary(config: borrow RedisConfig) -> Result<RedisConnection, RedisError> {
+    let sentinels = config.sentinelList();
+    let ms = config.connectMillisecond();
+    let deadline = deadlineAfter(ms);
+    var failure = RedisError.Closed;
+    for (i in 0..sentinels.length) {
+        let found = if (ms == 0) {
+            await primaryFrom(config, borrow sentinels[i], sentinels.length)
+        } else {
+            await Async.timeout(
+                shareUntil(deadline, sentinels.length - i),
+                RedisError.Timeout,
+                async () => await primaryFrom(config, borrow sentinels[i], sentinels.length),
+            )
+        };
+        match (found) {
+            Ok(connection) => { return Ok(connection); }
+            Err(RedisError.OutOfMemory) => { return Err(RedisError.OutOfMemory); }
+            Err(RedisError.Io(AsyncError.Cancelled)) => { return Err(RedisError.Io(AsyncError.Cancelled)); }
+            // The primary refused the credentials: another Sentinel names the same one.
+            Err(RedisError.Auth(kind)) => { failure = RedisError.Auth(kind); }
+            Err(e) => {
+                if (!(failure is RedisError.Auth(_))) {
+                    failure = e;
+                }
+            }
+        }
+    }
+    return Err(failure);
+}
+
+async fn primaryFrom(
+    config: borrow RedisConfig,
+    sentinel: borrow RedisConfig,
+    count: usize,
+) -> Result<RedisConnection, RedisError> {
+    var asked = sentinel.clone()?;
+    let ms = config.connectMillisecond();
+    let share = if (ms == 0) 0 else (ms / (count as u64 + 1)).max(1);
+    asked.connectTimeout(share);
+    asked.commandTimeout(share);
+    var session = await RedisConnection.connectHere(asked)?;
+    var ask = RedisCommand.of(["SENTINEL", "GET-MASTER-ADDR-BY-NAME"][..])?;
+    ask.arg(config.sentinelService())?;
+    let reply = await session.rawHere(ask, share)?;
+    if (reply.isError()) {
+        return Err(RedisError.Server(RedisErrors.kindOf(reply.bytes()!)));
+    }
+    // Null: this Sentinel doesn't watch a service of that name.
+    let parts = reply.items() ?? { return Err(RedisError.Config); };
+    if (parts.length != 2) {
+        return Err(RedisError.UnexpectedReply);
+    }
+    let host = parts[0].text() ?? { return Err(RedisError.UnexpectedReply); };
+    let portText = parts[1].text() ?? { return Err(RedisError.UnexpectedReply); };
+    let port = portText.parseInt<u16>() ?? { return Err(RedisError.UnexpectedReply); };
+    var target = config.clone()?;
+    target.setAddress(host, port)?;
+    var connection = await RedisConnection.openHere(target)?;
+    // A Sentinel that missed a failover names the old primary, which is a replica by now.
+    let role = RedisCommand.create("ROLE")?;
+    let answer = await connection.rawHere(role, ms)?;
+    if (answer.isError()) {
+        // An ACL user that may not run `ROLE`: a write will tell (`READONLY`).
+        return Ok(connection);
+    }
+    let states = answer.items() ?? { return Err(RedisError.UnexpectedReply); };
+    if (states.length == 0 || !states[0].isStatus("master") && states[0].text() != Some("master")) {
+        return Err(RedisError.Server(ServerErrorKind.ReadOnly));
+    }
+    return Ok(connection);
+}

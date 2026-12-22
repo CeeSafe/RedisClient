@@ -1,16 +1,16 @@
-// Live tests: TLS. The test makes a CA and a server certificate for localhost and 127.0.0.1 with /usr/bin/openssl in
-// the server's directory, and starts redis-server with a TLS port only.
+// Live tests: TLS. The test makes a CA and a server certificate for localhost and 127.0.0.1 in the server's directory,
+// with /usr/bin/openssl or the one `OPENSSL` names, and starts redis-server with a TLS port only.
 
 import ceetls_tls.TlsConfig;
 
-const OPENSSL: StringView = "/usr/bin/openssl";
+fn opensslPath() -> StringView => Environment.variable("OPENSSL") ?? "/usr/bin/openssl";
 
 fn openssl(args: Slice<StringView>) -> bool {
     var list = Vector<StringView>.create();
     for (a in args) {
         list.push(a)!;
     }
-    match (Process.run(OPENSSL, list)) {
+    match (Process.run(opensslPath(), list)) {
         Ok(status) => { return status == 0; }
         Err(_) => { return false; }
     }
@@ -34,20 +34,38 @@ fn makeCertificates(dir: StringView) -> bool {
     crt.append(".crt")!;
     var serial = String.from(ca.view())!;
     serial.append(".srl")!;
+    // The extensions, in a file, as macOS's openssl is a LibreSSL: it has no `-copy_extensions`, and marks no CA by
+    // itself. It also names a curve, and signs with SHA-256, only when told to.
+    var settings = String.from(dir)!;
+    settings.append("/openssl.cnf")!;
+    {
+        var file = File.create(settings.view())!;
+        file.write("""
+            [req]
+            distinguished_name = name
+            x509_extensions = authority
+            [name]
+            [authority]
+            basicConstraints = critical,CA:TRUE
+            [server]
+            subjectAltName = DNS:localhost,IP:127.0.0.1
+
+            """.bytes())!;
+    }
     return openssl(
         [
-            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout",
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve", "-config", settings.view(), "-nodes", "-keyout",
             caKey.view(), "-out", caCrt.view(), "-days", "2", "-subj", "/CN=RedisClient test CA",
         ][..],
     ) && openssl(
         [
-            "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key.view(),
-            "-out", csr.view(), "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve", "-config", settings.view(), "-nodes", "-keyout", key.view(),
+            "-out", csr.view(), "-subj", "/CN=localhost",
         ][..],
     ) && openssl(
         [
-            "x509", "-req", "-in", csr.view(), "-CA", caCrt.view(), "-CAkey", caKey.view(), "-CAserial",
-            serial.view(), "-CAcreateserial", "-copy_extensions", "copyall", "-out", crt.view(), "-days", "2",
+            "x509", "-req", "-sha256", "-in", csr.view(), "-CA", caCrt.view(), "-CAkey", caKey.view(), "-CAserial",
+            serial.view(), "-CAcreateserial", "-extfile", settings.view(), "-extensions", "server", "-out", crt.view(), "-days", "2",
         ][..],
     );
 }
@@ -117,7 +135,7 @@ fn connectsOverTls() -> Result<void, TestFailure> {
     if (!installed()) {
         return Ok();
     }
-    match (File.open(OPENSSL)) {
+    match (File.open(opensslPath())) {
         Ok(_) => {}
         Err(_) => { return Ok(); }
     }

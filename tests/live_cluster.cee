@@ -1,0 +1,349 @@
+// Live tests: a real Redis Cluster of three primaries and a replica, and real Sentinels watching a primary and its
+// replica. Each test starts its own servers and sets them up as `redis-cli --cluster create` would.
+
+/// How long the servers may take to agree on something, in milliseconds.
+const SETTLE_MILLIS: i64 = 30000;
+
+/// Runs `parts` on `server` itself and gives its reply, an error reply too.
+async fn ask(server: borrow RedisServer, parts: Slice<StringView>) -> Result<RedisValue, RedisError> {
+    var c = await RedisConnection.connect(server.config(""))?;
+    return await c.command(borrow RedisCommand.of(parts)?);
+}
+
+/// Whether `server`'s reply to `parts`, a text, holds `wanted`.
+async fn says(server: borrow RedisServer, parts: Slice<StringView>, wanted: StringView) -> bool =>
+    match (await ask(server, parts)) {
+        Ok(reply) => (reply.text() ?? "").contains(wanted),
+        Err(_) => false,
+    };
+
+/// Waits until `server` says `wanted`; false when it hasn't in time.
+async fn waitFor(server: borrow RedisServer, parts: Slice<StringView>, wanted: StringView) -> bool {
+    let until = Clock.unixMillis() + SETTLE_MILLIS;
+    while (Clock.unixMillis() < until) {
+        if (await says(server, parts, wanted)) {
+            return true;
+        }
+        match (await Timer.sleep(50)) {
+            Ok() => {}
+            Err(_) => { return false; }
+        }
+    }
+    return false;
+}
+
+/// Three primaries, with a third of the slots each, and a replica of the last.
+fn startCluster() -> Vector<RedisServer>? {
+    var nodes = Vector<RedisServer>.create();
+    for (i in 0..4) {
+        var bus = String.create();
+        bus.format("{}", freePort())!;
+        let args = [
+            "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "1000",
+            "--cluster-port", bus.view(), "--repl-diskless-sync-delay", "0",
+        ];
+        nodes.push(RedisServer.start(args[..]) ?? { return null; })!;
+    }
+    return Some(nodes);
+}
+
+async fn joinCluster(nodes: Slice<RedisServer>) -> Result<bool, RedisError> {
+    let ranges = ["0", "5460", "5461", "10922", "10923", "16383"];
+    for (i in 0..nodes.length) {
+        var epoch = String.create();
+        epoch.format("{}", i + 1)!;
+        let _ = await ask(borrow nodes[i], ["CLUSTER", "SET-CONFIG-EPOCH", epoch.view()][..])?;
+        if (i < 3) {
+            let _ = await ask(borrow nodes[i], ["CLUSTER", "ADDSLOTSRANGE", ranges[2 * i], ranges[2 * i + 1]][..])?;
+        }
+        if (i > 0) {
+            var port = String.create();
+            port.format("{}", nodes[i].port)!;
+            let configured = await ask(borrow nodes[i], ["CONFIG", "GET", "cluster-port"][..])?;
+            let bus = (configured.field("cluster-port") ?? { return Ok(false); }).text() ?? { return Ok(false); };
+            let _ = await ask(borrow nodes[0], ["CLUSTER", "MEET", "127.0.0.1", port.view(), bus][..])?;
+        }
+    }
+    for (i in 0..nodes.length) {
+        if (!await waitFor(borrow nodes[i], ["CLUSTER", "INFO"][..], "cluster_state:ok") ||
+            !await waitFor(borrow nodes[i], ["CLUSTER", "INFO"][..], "cluster_known_nodes:4")) {
+            return Ok(false);
+        }
+    }
+    let id = await ask(borrow nodes[2], ["CLUSTER", "MYID"][..])?;
+    let _ = await ask(borrow nodes[3], ["CLUSTER", "REPLICATE", id.text() ?? ""][..])?;
+    return Ok(await waitFor(borrow nodes[3], ["INFO", "replication"][..], "master_link_status:up"));
+}
+
+/// Whether `server` itself holds `value` as `key`.
+async fn holdsValue(server: borrow RedisServer, key: StringView, value: StringView) -> bool =>
+    match (await ask(server, ["GET", key][..])) {
+        Ok(reply) => valueIs(borrow reply, value),
+        Err(_) => false,
+    };
+
+async fn realSpread(
+    nodes: Slice<RedisServer>,
+    config: RedisConfig,
+    expect: borrow mut Expect,
+) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    expect.that(c.isCluster(), "a cluster connection");
+    // Slots 12182, 5061 and 0.
+    await c.set("foo", "1")?;
+    await c.set("bar", "2")?;
+    expect.that(await holdsValue(borrow nodes[2], "foo", "1"), "foo on the last primary");
+    expect.that(await holdsValue(borrow nodes[0], "bar", "2"), "bar on the first");
+    let values = await c.mget(["bar", "missing", "foo", "bar"][..])?;
+    expect.that(values.length == 4 && isText(borrow values[0], "2") && values[1].isNull(), "MGET's order");
+    expect.that(isText(borrow values[2], "1") && isText(borrow values[3], "2"), "MGET's order, from the third");
+    await c.mset(["a", "b", "c", "d"][..], ["1", "2", "3", "4"][..])?;
+    expect.that(await c.existsMany(["a", "b", "c", "d", "nope"][..])? == 4, "EXISTS adds up");
+    expect.that(await c.dbSize()? == 6, "DBSIZE adds up");
+    var scan = RedisScan.create();
+    var keys: usize = 0;
+    loop {
+        let _ = await scan.next(mut c)? ?? { break; };
+        keys += 1;
+    }
+    expect.that(keys == 6, "SCAN of every primary");
+    var p = RedisPipeline.create();
+    p.addParts(["GET", "foo"][..])?;
+    p.addParts(["SET", "bar", "9"][..])?;
+    p.addParts(["GET", "bar"][..])?;
+    p.addParts(["PING"][..])?;
+    let replies = await c.pipeline(p)?;
+    expect.that(replies.length == 4 && valueIs(borrow replies[0], "1") && valueIs(borrow replies[2], "9"), "pipeline");
+    expect.that(valueIs(borrow replies[3], "PONG"), "a pipeline's command without a key");
+    // A script the nodes don't know yet, on each of them.
+    let script = RedisScript.create("return {KEYS[1], redis.call('GET', KEYS[1])}")?;
+    for (key in ["foo", "bar", "a", "b"]) {
+        let got = await c.runScript(borrow script, [key][..], [][..])?;
+        let parts = got.items() ?? [][..];
+        expect.that(parts.length == 2 && valueIs(borrow parts[0], key), "a script on its key's node");
+    }
+    expect.fails(await c.run(["RENAME", "foo", "bar"][..]), "Server:server error", "RENAME across slots");
+    expect.that(await c.delMany(["a", "b", "c", "d"][..])? == 4, "DEL adds up");
+    await c.flushDb()?;
+    expect.that(await c.dbSize()? == 0, "FLUSHDB on every primary");
+    expect.that(c.isReusable(), "reusable at the end");
+    return Ok();
+}
+
+/// Moves slot 12182, `foo`'s, from the last primary to the second, with a connection that knows the old map.
+async fn realMigration(
+    nodes: Slice<RedisServer>,
+    config: RedisConfig,
+    expect: borrow mut Expect,
+) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(config)?;
+    await c.set("foo", "1")?;
+    let to = await ask(borrow nodes[1], ["CLUSTER", "MYID"][..])?;
+    let from = await ask(borrow nodes[2], ["CLUSTER", "MYID"][..])?;
+    let target = to.text() ?? "";
+    let source = from.text() ?? "";
+    let _ = await ask(borrow nodes[1], ["CLUSTER", "SETSLOT", "12182", "IMPORTING", source][..])?;
+    let _ = await ask(borrow nodes[2], ["CLUSTER", "SETSLOT", "12182", "MIGRATING", target][..])?;
+    expect.that(isText(borrow (await c.get("foo")?), "1"), "a key that hasn't moved");
+    // `{foo}new` isn't on the source, which answers ASK.
+    await c.set("{foo}new", "2")?;
+    var asked = await RedisConnection.connect(nodes[1].config(""))?;
+    var p = RedisPipeline.create();
+    p.addParts(["ASKING"][..])?;
+    p.addParts(["GET", "{foo}new"][..])?;
+    let replies = await asked.pipeline(p)?;
+    expect.that(replies.length == 2 && valueIs(borrow replies[1], "2"), "ASK was followed");
+    // A transaction on a key that isn't on the source goes there whole.
+    var both = RedisPipeline.create();
+    both.addParts(["SET", "{foo}whole", "4"][..])?;
+    both.addParts(["GET", "{foo}whole"][..])?;
+    let ran = await c.transaction(both)?;
+    expect.that(ran.length == 2 && valueIs(borrow ran[1], "4"), "ASK was followed by a transaction");
+    var port = String.create();
+    port.format("{}", nodes[1].port)!;
+    let moved = await ask(borrow nodes[2], ["MIGRATE", "127.0.0.1", port.view(), "foo", "0", "5000"][..])?;
+    expect.that(moved.isStatus("OK"), "MIGRATE");
+    expect.that(isText(borrow (await c.get("foo")?), "1"), "a key that moved");
+    for (i in [1usize, 2, 0]) {
+        let _ = await ask(borrow nodes[i], ["CLUSTER", "SETSLOT", "12182", "NODE", target][..])?;
+    }
+    // The connection's map is old: MOVED.
+    await c.set("foo", "3")?;
+    expect.that(await holdsValue(borrow nodes[1], "foo", "3"), "MOVED was followed");
+    let all = await c.mget(["foo", "{foo}new", "{foo}whole"][..])?;
+    expect.that(isText(borrow all[0], "3") && isText(borrow all[1], "2"), "both on the new node");
+    expect.that(isText(borrow all[2], "4"), "the transaction's key on the new node");
+    return Ok();
+}
+
+/// Writes `key` through `pool` until it works. False when it hasn't in time.
+async fn writeUntilDone(pool: borrow RedisPool, key: StringView, value: StringView) -> bool {
+    let until = Clock.unixMillis() + SETTLE_MILLIS;
+    while (Clock.unixMillis() < until) {
+        match (await pool.acquire()) {
+            Ok(l) => {
+                var lease = l;
+                if ((await lease.connection().set(key, value)).isOk()) {
+                    return true;
+                }
+            }
+            Err(_) => {}
+        }
+        match (await Timer.sleep(100)) {
+            Ok() => {}
+            Err(_) => { return false; }
+        }
+    }
+    return false;
+}
+
+/// The last primary hands over to its replica, and then the new primary dies and the old one takes over again.
+async fn realFailover(
+    nodes: Slice<RedisServer>,
+    config: RedisConfig,
+    expect: borrow mut Expect,
+) -> Result<void, RedisError> {
+    let pool = RedisPool.create(config, 1)?;
+    {
+        var lease = await pool.acquire()?;
+        // Slot 14915, still the last primary's.
+        await lease.connection().set("key:3", "1")?;
+        await lease.connection().set("bar", "1")?;
+    }
+    // The primaries refuse a replica that hasn't heard yet that a slot moved, and Redis gives up after five seconds
+    // without saying so: ask again, as an operator would.
+    let until = Clock.unixMillis() + SETTLE_MILLIS;
+    while (!await says(borrow nodes[3], ["INFO", "replication"][..], "role:master") && Clock.unixMillis() < until) {
+        let _ = await ask(borrow nodes[3], ["CLUSTER", "FAILOVER"][..])?;
+        (await Timer.sleep(1000)).mapErr((e) => RedisError.Io(e))?;
+    }
+    expect.that(await says(borrow nodes[3], ["INFO", "replication"][..], "role:master"), "the replica took over");
+    expect.that(
+        await waitFor(borrow nodes[2], ["INFO", "replication"][..], "master_link_status:up"),
+        "the old primary follows it",
+    );
+    {
+        // Nothing was lost, so the first command finds the new primary.
+        var lease = await pool.acquire()?;
+        await lease.connection().set("key:3", "2")?;
+        expect.that(await holdsValue(borrow nodes[3], "key:3", "2"), "on the new primary");
+        expect.that(isText(borrow (await lease.connection().get("bar")?), "1"), "the other nodes' sessions stay");
+    }
+    match (nodes[3].child.kill()) {
+        Ok() => {}
+        Err(_) => { expect.that(false, "the new primary was killed"); }
+    }
+    expect.that(await writeUntilDone(borrow pool, "key:3", "3"), "writes work after a primary dies");
+    expect.that(await holdsValue(borrow nodes[2], "key:3", "3"), "on the node that took over");
+    return Ok();
+}
+
+async fn realCluster(nodes: Slice<RedisServer>, expect: borrow mut Expect) -> Result<void, RedisError> {
+    if (!await joinCluster(nodes)?) {
+        expect.that(false, "the cluster formed");
+        return Ok();
+    }
+    var urls = Vector<String>.create();
+    for (i in 0..nodes.length) {
+        var url = String.create();
+        url.format("redis://127.0.0.1:{}", nodes[i].port)!;
+        urls.push(url)!;
+    }
+    // Through the replica first: any node knows the map.
+    let config = RedisConfig.cluster([urls[3].view(), urls[0].view()][..])?;
+    await realSpread(nodes, config.clone()?, mut expect)?;
+    await realMigration(nodes, config.clone()?, mut expect)?;
+    return await realFailover(nodes, config, mut expect);
+}
+
+@test
+fn worksWithARealCluster() -> Result<void, TestFailure> {
+    let nodes = startCluster() ?? { return Ok(); };
+    var expect = Expect.create();
+    let outcome = Async.run(realCluster(nodes.view(), mut expect));
+    return expect.result(outcome);
+}
+
+/// A Sentinel that watches the primary at `port` as `mymaster` and alone decides on a failover.
+fn startSentinel(port: u16) -> RedisServer {
+    let dir = Directory.temporary()!;
+    var path = String.from(dir.view())!;
+    path.append("/sentinel.conf")!;
+    var text = String.create();
+    text.format("sentinel monitor mymaster 127.0.0.1 {} 1\n", port)!;
+    text.append("sentinel down-after-milliseconds mymaster 1000\nsentinel failover-timeout mymaster 5000\n")!;
+    {
+        var file = File.create(path.view())!;
+        file.write(text.view().bytes())!;
+    }
+    let own = freePort();
+    var ownText = String.create();
+    ownText.format("{}", own)!;
+    let args = [path.view(), "--port", ownText.view(), "--bind", "127.0.0.1", "--dir", dir.view(), "--sentinel"];
+    var list = Vector<StringView>.create();
+    for (a in args) {
+        list.push(a)!;
+    }
+    let child = Process.spawn(serverPath(), list, ChildOptions.quiet())!;
+    let sentinel = RedisServer { child: child, port: own, dir: dir, extra: Vector<String>.create() };
+    sentinel.waitUntilListening();
+    return sentinel;
+}
+
+async fn realSentinel(
+    first: borrow RedisServer,
+    second: borrow RedisServer,
+    sentinel: borrow RedisServer,
+    unused: u16,
+    expect: borrow mut Expect,
+) -> Result<void, RedisError> {
+    let master = ["SENTINEL", "MASTER", "mymaster"];
+    let until = Clock.unixMillis() + SETTLE_MILLIS;
+    loop {
+        let state = await ask(sentinel, master[..])?;
+        let replicas = state.field("num-slaves") ?? { break; };
+        if (valueIs(replicas, "1") || Clock.unixMillis() > until) {
+            break;
+        }
+        match (await Timer.sleep(100)) {
+            Ok() => {}
+            Err(e) => { return Err(RedisError.Io(e)); }
+        }
+    }
+    var known = String.create();
+    known.format("redis://127.0.0.1:{}", sentinel.port)!;
+    var dead = String.create();
+    dead.format("redis://127.0.0.1:{}", unused)!;
+    let config = RedisConfig.sentinel("mymaster", [dead.view(), known.view()][..])?;
+    let other = RedisConfig.sentinel("other", [known.view()][..])?;
+    expect.fails(await RedisConnection.connect(other), "Config", "a service no Sentinel knows");
+    let pool = RedisPool.create(config, 1)?;
+    {
+        var lease = await pool.acquire()?;
+        await lease.connection().set("foo", "1")?;
+        expect.that(await holdsValue(first, "foo", "1"), "on the primary");
+    }
+    // A failover that was asked for: the old primary closes its clients or refuses their writes.
+    // A Sentinel that hasn't examined the replica yet refuses (`NOGOODSLAVE`), for up to ten seconds.
+    let asked = Clock.unixMillis() + SETTLE_MILLIS;
+    while ((await ask(sentinel, ["SENTINEL", "FAILOVER", "mymaster"][..])).isErr() && Clock.unixMillis() < asked) {
+        (await Timer.sleep(500)).mapErr((e) => RedisError.Io(e))?;
+    }
+    expect.that(await waitFor(second, ["INFO", "replication"][..], "role:master"), "the replica was promoted");
+    expect.that(await waitFor(first, ["INFO", "replication"][..], "master_link_status:up"), "the old one follows it");
+    expect.that(await writeUntilDone(borrow pool, "foo", "2"), "writes work after the failover");
+    expect.that(await holdsValue(second, "foo", "2"), "on the new primary");
+    return Ok();
+}
+
+@test
+fn findsThePrimaryThroughARealSentinel() -> Result<void, TestFailure> {
+    let first = RedisServer.start(["--repl-diskless-sync-delay", "0"][..]) ?? { return Ok(); };
+    var port = String.create();
+    port.format("{}", first.port)!;
+    let second = RedisServer.start(["--replicaof", "127.0.0.1", port.view()][..]) ?? { return Ok(); };
+    let sentinel = startSentinel(first.port);
+    var expect = Expect.create();
+    let outcome = Async.run(realSentinel(borrow first, borrow second, borrow sentinel, freePort(), mut expect));
+    return expect.result(outcome);
+}

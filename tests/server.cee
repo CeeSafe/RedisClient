@@ -1,12 +1,13 @@
-// The live tests' server and helpers. Each live test starts its own /usr/bin/redis-server on 127.0.0.1, on a free
-// port, with nothing saved to disk and a temporary directory of its own, and stops it when the test ends (the
-// `RedisServer` drops). Where redis-server is not installed, the live tests pass without running.
+// The live tests' server and helpers. Each live test starts its own redis-server, /usr/bin/redis-server or the one that
+// `REDIS_SERVER` names, on 127.0.0.1, on a free port, with nothing saved to disk and a temporary directory of its own,
+// and stops it when the test ends (the `RedisServer` drops). Where there is no redis-server, the live tests pass
+// without running.
 //
 // Each scenario is an async fn run with `Async.run(...)` (or `Async.runWorkers`) from the sync test, as in
 // PostgresClient's live tests. A scenario notes what it saw in an `Expect` and returns a `RedisError` only for a
 // failure it did not expect; the test then reports both.
 
-const SERVER: StringView = "/usr/bin/redis-server";
+fn serverPath() -> StringView => Environment.variable("REDIS_SERVER") ?? "/usr/bin/redis-server";
 
 struct RedisServer {
     child: ChildProcess;
@@ -110,7 +111,7 @@ impl RedisServer {
 }
 
 fn installed() -> bool {
-    match (File.open(SERVER)) {
+    match (File.open(serverPath())) {
         Ok(_) => { return true; }
         Err(_) => { return false; }
     }
@@ -134,7 +135,7 @@ fn spawnServer(port: u16, dir: StringView, extra: Slice<String>, tls: bool) -> C
         args.push(e.view())!;
     }
     let options = ChildOptions.quiet();
-    return Process.spawn(SERVER, args, options)!;
+    return Process.spawn(serverPath(), args, options)!;
 }
 
 /// A port nothing listens on now.

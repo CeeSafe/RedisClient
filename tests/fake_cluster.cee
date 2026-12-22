@@ -1,0 +1,454 @@
+// A fake Redis Cluster, and fake Sentinels, for tests that need nodes to move slots, fail or be demoted at a chosen
+// moment: each node is a RESP2 server on 127.0.0.1, on a free port, in threads of its own. A node keeps its own keys
+// and, as a real one does, answers `MOVED` for a slot another node serves, `ASK` for one that is moving, and
+// `CROSSSLOT` for keys in several. It knows only the commands these tests send.
+
+struct FakeNode {
+    port: u16;
+    data: Vector<RedisPair>;
+    /// The commands it was sent, by name, apart from the handshake's.
+    seen: Vector<String>;
+    /// It closes every connection, as a node that died.
+    down: bool;
+    /// It takes connections and commands, and answers nothing, as a node that hangs.
+    silent: bool;
+    /// It answers writes with `READONLY`.
+    replica: bool;
+    /// The node it names as a Sentinel, when that isn't the world's `primary`.
+    names: usize?;
+}
+
+struct FakeWorld {
+    nodes: Vector<FakeNode>;
+    /// The node that serves each slot.
+    owners: Vector<usize>;
+    /// A slot whose keys are asked for at another node: `ASK`.
+    movingSlot: usize?;
+    movingTo: usize;
+    /// How many more keyed commands get `TRYAGAIN`.
+    tryAgain: u32;
+    /// The node the Sentinels name.
+    primary: usize;
+}
+
+struct FakeSession {
+    asking: bool;
+    multi: bool;
+    refused: bool;
+    queued: Vector<Vector<String>>;
+}
+
+fn status(out: borrow mut Vector<u8>, text: StringView) {
+    out.extend(text.bytes())!;
+    out.extend("\r\n".bytes())!;
+}
+
+fn bulk(out: borrow mut Vector<u8>, text: StringView) {
+    var head = String.create();
+    head.format("${}\r\n{}\r\n", text.length, text)!;
+    out.extend(head.view().bytes())!;
+}
+
+fn count(out: borrow mut Vector<u8>, kind: StringView, n: usize) {
+    var head = String.create();
+    head.format("{}{}\r\n", kind, n)!;
+    out.extend(head.view().bytes())!;
+}
+
+impl FakeWorld {
+    fn find(borrow this, node: usize, key: StringView) -> usize? {
+        for (i in 0..this.nodes[node].data.length) {
+            if (this.nodes[node].data[i].key.view() == key) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn put(borrow mut this, node: usize, key: StringView, value: StringView) {
+        match (this.find(node, key)) {
+            Some(i) => { this.nodes[node].data[i].value = String.from(value)!; }
+            null => {
+                this.nodes[node].data.push(RedisPair { key: String.from(key)!, value: String.from(value)! })!;
+            }
+        }
+    }
+
+    /// The error for a command on `keys`, or null when node `me` serves them.
+    fn refusal(borrow mut this, me: usize, keys: Slice<StringView>, asking: bool, write: bool) -> String? {
+        if (keys.length == 0) {
+            return null;
+        }
+        let slot = RedisCluster.slotOf(keys[0].bytes()) as usize;
+        for (k in keys) {
+            if (RedisCluster.slotOf(k.bytes()) as usize != slot) {
+                return Some(String.from("-CROSSSLOT Keys in request don't hash to the same slot")!);
+            }
+        }
+        var text = String.create();
+        if (this.movingSlot == Some(slot)) {
+            if (this.owners[slot] == me) {
+                text.format("-ASK {} 127.0.0.1:{}", slot, this.nodes[this.movingTo].port)!;
+                return Some(text);
+            }
+            if (this.movingTo == me && asking) {
+                return null;
+            }
+        }
+        if (this.owners[slot] != me) {
+            text.format("-MOVED {} 127.0.0.1:{}", slot, this.nodes[this.owners[slot]].port)!;
+            return Some(text);
+        }
+        if (this.tryAgain > 0) {
+            this.tryAgain -= 1;
+            return Some(String.from("-TRYAGAIN Multiple keys request during rehashing of slot")!);
+        }
+        if (write && this.nodes[me].replica) {
+            return Some(String.from("-READONLY You can't write against a read only replica.")!);
+        }
+        return null;
+    }
+
+    fn slots(borrow this, out: borrow mut Vector<u8>) {
+        var ranges = Vector<u8>.create();
+        var n: usize = 0;
+        var first: usize = 0;
+        for (s in 0..16384) {
+            if (s == 16383 || this.owners[s + 1] != this.owners[s]) {
+                ranges.extend("*3\r\n".bytes())!;
+                count(mut ranges, ":", first);
+                count(mut ranges, ":", s);
+                ranges.extend("*3\r\n".bytes())!;
+                bulk(mut ranges, "127.0.0.1");
+                count(mut ranges, ":", this.nodes[this.owners[s]].port as usize);
+                bulk(mut ranges, "id");
+                first = s + 1;
+                n += 1;
+            }
+        }
+        count(out, "*", n);
+        out.extend(ranges.view())!;
+    }
+
+    /// Runs a command on node `me` and writes its reply.
+    fn run(borrow mut this, me: usize, parts: Slice<String>, asking: bool, out: borrow mut Vector<u8>) {
+        let name = parts[0].view();
+        var keys = Vector<StringView>.create();
+        var write = false;
+        if (name == "GET" || name == "EXISTS" || name == "MGET") {
+            for (i in 1..parts.length) {
+                keys.push(parts[i].view())!;
+            }
+        } else if (name == "DEL") {
+            write = true;
+            for (i in 1..parts.length) {
+                keys.push(parts[i].view())!;
+            }
+        } else if (name == "SET") {
+            write = true;
+            keys.push(parts[1].view())!;
+        } else if (name == "MSET") {
+            write = true;
+            var i: usize = 1;
+            while (i < parts.length) {
+                keys.push(parts[i].view())!;
+                i += 2;
+            }
+        }
+        match (this.refusal(me, keys.view(), asking, write)) {
+            Some(error) => {
+                status(out, error.view());
+                return;
+            }
+            null => {}
+        }
+        if (name == "CLUSTER") {
+            this.slots(out);
+        } else if (name == "PING") {
+            status(out, "+PONG");
+        } else if (name == "ROLE") {
+            out.extend("*1\r\n".bytes())!;
+            bulk(out, if (this.nodes[me].replica) "slave" else "master");
+        } else if (name == "SENTINEL") {
+            if (parts[2].view() != "mymaster") {
+                status(out, "*-1");
+                return;
+            }
+            var port = String.create();
+            port.format("{}", this.nodes[this.nodes[me].names ?? this.primary].port)!;
+            out.extend("*2\r\n".bytes())!;
+            bulk(out, "127.0.0.1");
+            bulk(out, port.view());
+        } else if (name == "SET") {
+            this.put(me, parts[1].view(), parts[2].view());
+            status(out, "+OK");
+        } else if (name == "MSET") {
+            for (i in 0..(parts.length - 1) / 2) {
+                this.put(me, parts[1 + 2 * i].view(), parts[2 + 2 * i].view());
+            }
+            status(out, "+OK");
+        } else if (name == "GET" || name == "MGET") {
+            if (name == "MGET") {
+                count(out, "*", keys.length);
+            }
+            for (k in keys.view()) {
+                match (this.find(me, k)) {
+                    Some(i) => { bulk(out, this.nodes[me].data[i].value.view()); }
+                    null => { status(out, "$-1"); }
+                }
+            }
+        } else if (name == "EXISTS" || name == "DEL") {
+            var n: usize = 0;
+            for (k in keys.view()) {
+                match (this.find(me, k)) {
+                    Some(i) => {
+                        n += 1;
+                        if (name == "DEL") {
+                            let _ = this.nodes[me].data.remove(i);
+                        }
+                    }
+                    null => {}
+                }
+            }
+            count(out, ":", n);
+        } else if (name == "DBSIZE") {
+            count(out, ":", this.nodes[me].data.length);
+        } else if (name == "FLUSHDB") {
+            this.nodes[me].data.clear();
+            status(out, "+OK");
+        } else if (name == "SCAN") {
+            // One key a page: the cursor is the next key's index.
+            let at = parts[1].view().parseInt<usize>()!;
+            let length = this.nodes[me].data.length;
+            var next = String.create();
+            next.format("{}", if (at + 1 < length) at + 1 else 0)!;
+            out.extend("*2\r\n".bytes())!;
+            bulk(out, next.view());
+            if (at < length) {
+                out.extend("*1\r\n".bytes())!;
+                bulk(out, this.nodes[me].data[at].key.view());
+            } else {
+                out.extend("*0\r\n".bytes())!;
+            }
+        } else {
+            status(out, "-ERR unknown command");
+        }
+    }
+
+    /// Answers one command of a session with node `me`.
+    fn answer(
+        borrow mut this,
+        me: usize,
+        session: borrow mut FakeSession,
+        parts: Vector<String>,
+        out: borrow mut Vector<u8>,
+    ) {
+        let name = String.from(parts[0].view())!;
+        if (name.view() != "HELLO") {
+            this.nodes[me].seen.push(String.from(name.view())!)!;
+        }
+        if (name.view() == "ASKING") {
+            session.asking = true;
+            status(out, "+OK");
+            return;
+        }
+        if (name.view() == "MULTI") {
+            session.multi = true;
+            session.refused = false;
+            session.queued.clear();
+            status(out, "+OK");
+            return;
+        }
+        if (name.view() == "EXEC") {
+            // `ASKING` before `MULTI` holds until here.
+            let asking = session.asking;
+            session.multi = false;
+            session.asking = false;
+            if (session.refused) {
+                status(out, "-EXECABORT Transaction discarded because of previous errors.");
+                return;
+            }
+            count(out, "*", session.queued.length);
+            for (command in session.queued.view()) {
+                this.run(me, command.view(), asking, out);
+            }
+            return;
+        }
+        if (session.multi) {
+            if (name.view() == "NOSUCH") {
+                session.refused = true;
+                status(out, "-ERR unknown command");
+                return;
+            }
+            let key = parts[1].view();
+            match (this.refusal(me, [key][..], session.asking, true)) {
+                Some(error) => {
+                    session.refused = true;
+                    status(out, error.view());
+                }
+                null => {
+                    session.queued.push(parts)!;
+                    status(out, "+QUEUED");
+                }
+            }
+            return;
+        }
+        let asking = session.asking;
+        session.asking = false;
+        this.run(me, parts.view(), asking, out);
+    }
+}
+
+fn fakeSession(world: Arc<Mutex<FakeWorld>>, me: usize, stream: TcpStream) {
+    var s = stream;
+    var session = FakeSession { asking: false, multi: false, refused: false, queued: Vector<Vector<String>>.create() };
+    var input = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = s.read(mut buffer[..]).ok() ?? 0;
+        if (n == 0) {
+            return;
+        }
+        input.extend(buffer[0..n])!;
+        var out = Vector<u8>.create();
+        loop {
+            let (value, used) = Resp.parse(input.view())! ?? { break; };
+            var rest = Vector<u8>.create();
+            rest.extend(input[used..])!;
+            input = rest;
+            var parts = Vector<String>.create();
+            for (item in value.items()!) {
+                parts.push(String.from(item.text()!)!)!;
+            }
+            var guard = world.get().lock();
+            if (guard.data().nodes[me].down) {
+                return;
+            }
+            if (guard.data().nodes[me].silent) {
+                continue;
+            }
+            guard.data().answer(me, mut session, parts, mut out);
+        }
+        match (s.write(out.view())) {
+            Ok() => {}
+            Err(_) => { return; }
+        }
+    }
+}
+
+fn fakeNode(world: Arc<Mutex<FakeWorld>>, me: usize, listener: Arc<TcpListener>) {
+    var sessions = Vector<Thread<void>>.create();
+    loop {
+        let stream = listener.get().accept().ok() ?? { break; };
+        let shared = world.clone();
+        sessions.push(Thread.spawn(move () => fakeSession(shared, me, stream))!)!;
+    }
+    for (t in sessions.drain()) {
+        t.join();
+    }
+}
+
+/// The nodes, stopped by `finish` once every client is closed.
+struct FakeCluster {
+    world: Arc<Mutex<FakeWorld>>;
+    listeners: Vector<Arc<TcpListener>>;
+    threads: Vector<Thread<void>>;
+}
+
+impl FakeCluster {
+    /// `count` nodes that share the slots evenly.
+    fn start(count: usize) -> FakeCluster {
+        var world = FakeWorld {
+            nodes: Vector<FakeNode>.create(),
+            owners: Vector<usize>.create(),
+            movingSlot: null,
+            movingTo: 0,
+            tryAgain: 0,
+            primary: 0,
+        };
+        var listeners = Vector<Arc<TcpListener>>.create();
+        for (_ in 0..count) {
+            let listener = TcpListener.bind("127.0.0.1", 0)!;
+            world.nodes.push(FakeNode {
+                port: listener.port()!,
+                data: Vector<RedisPair>.create(),
+                seen: Vector<String>.create(),
+                down: false,
+                silent: false,
+                replica: false,
+                names: null,
+            })!;
+            listeners.push(Arc<TcpListener>.create(listener)!)!;
+        }
+        for (s in 0usize..16384) {
+            world.owners.push(s * count / 16384)!;
+        }
+        let shared = Arc<Mutex<FakeWorld>>.create(Mutex<FakeWorld>.create(world)!)!;
+        var threads = Vector<Thread<void>>.create();
+        for (i in 0..count) {
+            let mine = shared.clone();
+            let listener = listeners[i].clone();
+            threads.push(Thread.spawn(move () => fakeNode(mine, i, listener))!)!;
+        }
+        return FakeCluster { world: shared, listeners: listeners, threads: threads };
+    }
+
+    fn finish(this) {
+        var all = this;
+        for (l in all.listeners.view()) {
+            l.get().shutdown()!;
+        }
+        for (t in all.threads.drain()) {
+            t.join();
+        }
+    }
+
+    /// The fake's state. A node holds the lock only while it answers a command, so an async test can spin for it,
+    /// where it may not wait on `lock`.
+    fn hold(borrow this) -> MutexGuard<FakeWorld> {
+        loop {
+            match (this.world.get().tryLock()) {
+                Some(guard) => { return guard; }
+                null => {}
+            }
+        }
+    }
+
+    fn url(borrow this, node: usize) -> String {
+        var guard = this.hold();
+        let port = guard.data().nodes[node].port;
+        var url = String.create();
+        url.format("redis://127.0.0.1:{}", port)!;
+        return url;
+    }
+
+    /// A cluster configuration that names node `node` alone.
+    fn config(borrow this, node: usize) -> RedisConfig {
+        let url = this.url(node);
+        return RedisConfig.cluster([url.view()][..])!;
+    }
+
+    /// How many times node `node` was sent `name`.
+    fn sent(borrow this, node: usize, name: StringView) -> usize {
+        var n: usize = 0;
+        var guard = this.hold();
+        let world = guard.data();
+        for (s in world.nodes[node].seen.view()) {
+            if (s.view() == name) {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    fn holds(borrow this, node: usize, key: StringView) -> bool {
+        var guard = this.hold();
+        return guard.data().find(node, key).isSome();
+    }
+
+    /// Gives `slot` to node `node`, with nobody told.
+    fn give(borrow this, slot: u16, node: usize) {
+        var guard = this.hold();
+        guard.data().owners[slot as usize] = node;
+    }
+}

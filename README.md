@@ -84,6 +84,22 @@ let released = await c.runScript(release, ["lock:report"][..], ["token-1"][..])?
   `idleLimit(ms)` (a minute by default) is checked with `PING` when next taken and replaced if that fails, so the
   pool recovers from a restarted server. A cancelled or failed `acquire` gives its slot back. `lease.discard()`
   drops the connection explicitly.
+- **Cluster.** `RedisConfig.cluster(["redis://10.0.0.1:7000", "redis://10.0.0.2:7000"][..])?` makes connections and
+  pools for a Redis Cluster, through any of its nodes; the same commands work on them. A connection keeps the map of
+  hash slots and at most one session with each node, opened when first needed, sends each command to its key's node,
+  and follows `MOVED`, `ASK`, `TRYAGAIN` and a failover's `READONLY`. `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` and
+  `TOUCH` over several slots are divided (and so aren't atomic); `FLUSHDB`, `DBSIZE`, `KEYS` and `SCRIPT LOAD` go to
+  every primary; `RedisScan` walks each. A pipeline is divided between the nodes, one node after another, so its
+  commands on one slot run in order; one for every primary runs after all that are before it and before all that
+  follow. A `transaction` needs its keys in one slot (`{user:1}:name`; `RedisCluster.slotOf(key)`). Other commands
+  over several slots fail with `CROSSSLOT`, and those that need one server's session (`MULTI`, `WATCH`, `SELECT`,
+  `CLIENT SETNAME`, `WAIT`, `WAITAOF`, a raw `SCAN`) with `ERR`. A command whose session was lost partway may have
+  run, so it fails and isn't sent again; the next one reads the map anew. Replicas are never read from.
+- **Sentinel.** `RedisConfig.sentinel("mymaster", ["redis://10.0.0.1:26379"][..])?` asks the Sentinels for the primary
+  at each connect, and checks its `ROLE`. The Sentinels share the connect timeout, as a cluster's nodes do at the
+  first connect, so one that hangs, or that names a server that does, is passed over. The URLs' credentials and TLS
+  are the Sentinels'; set the primary's on the result. A connection that got `READONLY` isn't reused, so a pool finds
+  the new primary after a failover.
 - **Errors.** `RedisError` is `Io`, `Tls`, `OutOfMemory`, `Server(kind)`, `Auth(kind)`, `Timeout`, `Protocol`,
   `UnexpectedReply`, `NotText`, `Closed`, `Broken`, `Config`, `TooLarge` or `TransactionAborted`. `ServerErrorKind`
   names the first word of an error reply: `WRONGTYPE`, `NOSCRIPT`, `NOAUTH`, `WRONGPASS`, `NOPERM`, `BUSY`,
@@ -95,7 +111,7 @@ let released = await c.runScript(release, ["lock:report"][..], ["token-1"][..])?
 
 ## Not yet
 
-- Redis Cluster: `MOVED` and `ASK` are reported as `Server(Redirect)`, not followed. Sentinel.
+- Reading from a cluster's replicas, and sending a pipeline's parts to several nodes at once.
 - Sharded pub/sub (`SSUBSCRIBE`) messages arrive as messages, but `ssubscribe` has no helper.
 - Retrying a command on a pooled connection the server closed while it sat idle for less than `idleLimit`: that
   command fails (`Closed` or `Io`) and the next lease opens a fresh connection.
@@ -105,6 +121,7 @@ let released = await c.runScript(release, ["lock:report"][..], ["token-1"][..])?
 
 ```sh
 ceesafec test --jobs 2                     # unit tests, and live tests if /usr/bin/redis-server is installed
+REDIS_SERVER=/path/to/redis-server ceesafec test --jobs 2   # live tests with another redis-server
 ceesafec test --jobs 2 --sweep cancel
 ```
 
@@ -131,7 +148,12 @@ temporary directory, and stops it when the test ends. Without redis-server they 
 - **Pool:** reuse and the cases that drop a connection; 12 tasks over 4 workers sharing 3 connections; cancelled
   acquires; recovery after the server restarts.
 - **TLS:** a CA and server certificate made with `openssl` in the test's directory, checked by host name and by IP
-  address; the public roots and a wrong name refused; `#insecure`; RESP2 and the pool over TLS.
+  address; the public roots and a wrong name refused; `#insecure`; RESP2 and the pool over TLS. The server must be
+  built with TLS; `OPENSSL` names another `openssl` than `/usr/bin/openssl`.
+- **Cluster:** three primaries and a replica: commands, `SCAN`, pipelines and scripts over all of them, a slot that
+  moves under an open connection (`ASK`, `MOVED`), a handover to the replica, and a primary that is killed.
+- **Sentinel:** a Sentinel that is down, a service none knows, and a failover to the replica. `tests/cluster.cee` has
+  the cases that real servers don't give on demand, against fake nodes.
 
 A live test that panics (as under `--sweep alloc`, where the test harness's own allocations fail) leaves its
 redis-server running.

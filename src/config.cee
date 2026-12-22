@@ -30,6 +30,12 @@ public struct RedisConfig {
     private connectMillis: u64;
     private commandMillis: u64;
     private resp: RedisProtocol;
+    /// Some of a cluster's nodes; none for one server.
+    private seeds: Vector<RedisAddress>;
+    /// The Sentinels to ask for the primary, each with its own credentials and TLS; none to connect to the host.
+    private sentinels: Vector<RedisConfig>;
+    /// The name the Sentinels know the primary by.
+    private service: String;
 
     /// A configuration for `host`:6379, database 0, without TLS or credentials.
     public fn create(host: StringView, port: u16) -> Result<RedisConfig, RedisError> {
@@ -65,7 +71,50 @@ public struct RedisConfig {
         connectMillis: DEFAULT_CONNECT_MILLIS,
         commandMillis: 0,
         resp: RedisProtocol.Auto,
+        seeds: Vector<RedisAddress>.create(),
+        sentinels: Vector<RedisConfig>.create(),
+        service: String.create(),
     };
+
+    /// A configuration for a Redis Cluster, through any of its nodes: `urls` are read as `parse` does, and the client
+    /// finds the other nodes from them. Several nodes let it connect while one is down.
+    ///
+    /// The first URL's credentials, TLS and options serve every node. A cluster has only database 0, so a URL with
+    /// another, a Unix socket, or URLs of which only some use TLS are `Config`.
+    public fn cluster(urls: Slice<StringView>) -> Result<RedisConfig, RedisError> {
+        if (urls.length == 0) {
+            return Err(RedisError.Config);
+        }
+        var config = RedisConfig.parse(urls[0])?;
+        for (url in urls) {
+            let node = RedisConfig.parse(url)?;
+            if (node.databaseIndex != 0 || node.socketPath.length > 0 || node.isTls() != config.isTls()) {
+                return Err(RedisError.Config);
+            }
+            allocated(config.seeds.push(addressOf(node.host(), node.port())?))?;
+        }
+        return Ok(config);
+    }
+
+    /// A configuration for the primary of `service` (`mymaster`), which the Sentinels at `urls` name. Every connect
+    /// asks them again, so that after a failover new connections go to the new primary; a pool drops a connection
+    /// whose server answers `READONLY`.
+    ///
+    /// The URLs' credentials and TLS are the Sentinels' own. The primary's are set on the result: `credentials`,
+    /// `useTls`, `database` and the rest.
+    public fn sentinel(service: StringView, urls: Slice<StringView>) -> Result<RedisConfig, RedisError> {
+        if (service.length == 0 || urls.length == 0) {
+            return Err(RedisError.Config);
+        }
+        var config = RedisConfig.empty();
+        allocated(config.service.append(service))?;
+        for (url in urls) {
+            var sentinel = RedisConfig.parse(url)?;
+            sentinel.databaseIndex = 0; // a Sentinel has no databases
+            allocated(config.sentinels.push(sentinel))?;
+        }
+        return Ok(config);
+    }
 
     /// Reads a URL: `redis://[[user]:password@]host[:port][/db][?option=value&…]`, or `rediss://` for TLS.
     ///
@@ -361,7 +410,33 @@ public struct RedisConfig {
         copy.connectMillis = this.connectMillis;
         copy.commandMillis = this.commandMillis;
         copy.resp = this.resp;
+        for (seed in this.seeds.view()) {
+            allocated(copy.seeds.push(addressOf(seed.host.view(), seed.port)?))?;
+        }
+        for (sentinel in this.sentinels.view()) {
+            allocated(copy.sentinels.push(sentinel.clone()?))?;
+        }
+        allocated(copy.service.append(this.service.view()))?;
         return Ok(copy);
+    }
+
+    /// Whether this is a cluster's configuration.
+    public fn isCluster(borrow this) -> bool => this.seeds.length > 0;
+
+    /// Whether Sentinels are asked for the primary.
+    public fn isSentinel(borrow this) -> bool => this.sentinels.length > 0;
+
+    fn seedCount(borrow this) -> usize => this.seeds.length;
+    fn seedAt(borrow this, i: usize) -> Result<RedisAddress, RedisError> =>
+        addressOf(this.seeds[i].host.view(), this.seeds[i].port);
+    fn sentinelList(borrow this) -> Slice<RedisConfig> => this.sentinels.view();
+    fn sentinelService(borrow this) -> StringView => this.service.view();
+
+    /// Points the configuration at one server.
+    fn setAddress(borrow mut this, host: StringView, port: u16) -> Result<void, RedisError> {
+        this.hostName.clear();
+        this.portNumber = port;
+        return allocated(this.hostName.append(host));
     }
 
     public fn host(borrow this) -> StringView => this.hostName.view();

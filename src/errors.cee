@@ -60,7 +60,8 @@ public enum ServerErrorKind {
     ReadOnly,
     /// `EXECABORT`: a command of a transaction was refused while queuing, so none ran.
     ExecAbort,
-    /// `MOVED` or `ASK`: a cluster redirection, which this client does not follow.
+    /// `MOVED` or `ASK`: a cluster redirection. A client of a cluster (`RedisConfig.cluster`) follows it, so this is
+    /// what a client of one server gets from a cluster's node, or one that was redirected too many times.
     Redirect,
     /// `TRYAGAIN`, `CLUSTERDOWN` or `MASTERDOWN`.
     Unavailable,

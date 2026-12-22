@@ -348,8 +348,10 @@ async fn typesScenario(server: borrow RedisServer, expect: borrow mut Expect) ->
     expect.that(set is RedisValue.Set(_) && (set.items() ?? [][..]).length == 3, "set");
     let attributed = await debugProtocol(mut c, "attrib")?;
     expect.that(valueIs(attributed, "Some real reply following the attribute"), "attribute skipped");
-    // A push, then the reply: the push waits in the queue.
+    // A push waits in the queue. Some servers send it before the reply, and Redis 7.2.5 after it, for the next command
+    // to read.
     let afterPush = await debugProtocol(mut c, "push")?;
+    await c.ping()?;
     let push = c.takePush();
     expect.that(push.isSome(), "push queued");
     match (push) {

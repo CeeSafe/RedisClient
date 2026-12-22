@@ -17,4 +17,4 @@ Checked against: ceesafec 0.95.107, ceetls 972652b.
 | An empty slice literal `[][..]` has no type in one arm of an `if` expression (N0259) even when the other arm gives one. | workaround | Optional lists of keys and arguments. | Written as statements. |
 | A method can't share a field's name (N0228). | workaround | Accessors named after what they return (`subscriber.connection()`). | The field is `session`. |
 
-Not settled: Redis Cluster and Sentinel aren't implemented here (not a language gap); see the README's "Not yet".
+Not settled: Redis Cluster and Sentinel have run only against fake nodes; see the README's "Not yet".
