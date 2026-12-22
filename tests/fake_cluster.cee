@@ -10,8 +10,12 @@ struct FakeNode {
     seen: Vector<String>;
     /// It closes every connection, as a node that died.
     down: bool;
+    /// It takes connections and commands, and answers nothing, as a node that hangs.
+    silent: bool;
     /// It answers writes with `READONLY`.
     replica: bool;
+    /// The node it names as a Sentinel, when that isn't the world's `primary`.
+    names: usize?;
 }
 
 struct FakeWorld {
@@ -171,7 +175,7 @@ impl FakeWorld {
                 return;
             }
             var port = String.create();
-            port.format("{}", this.nodes[this.primary].port)!;
+            port.format("{}", this.nodes[this.nodes[me].names ?? this.primary].port)!;
             out.extend("*2\r\n".bytes())!;
             bulk(out, "127.0.0.1");
             bulk(out, port.view());
@@ -232,7 +236,13 @@ impl FakeWorld {
     }
 
     /// Answers one command of a session with node `me`.
-    fn answer(borrow mut this, me: usize, session: borrow mut FakeSession, parts: Vector<String>, out: borrow mut Vector<u8>) {
+    fn answer(
+        borrow mut this,
+        me: usize,
+        session: borrow mut FakeSession,
+        parts: Vector<String>,
+        out: borrow mut Vector<u8>,
+    ) {
         let name = String.from(parts[0].view())!;
         if (name.view() != "HELLO") {
             this.nodes[me].seen.push(String.from(name.view())!)!;
@@ -250,20 +260,28 @@ impl FakeWorld {
             return;
         }
         if (name.view() == "EXEC") {
+            // `ASKING` before `MULTI` holds until here.
+            let asking = session.asking;
             session.multi = false;
+            session.asking = false;
             if (session.refused) {
                 status(out, "-EXECABORT Transaction discarded because of previous errors.");
                 return;
             }
             count(out, "*", session.queued.length);
             for (command in session.queued.view()) {
-                this.run(me, command.view(), false, out);
+                this.run(me, command.view(), asking, out);
             }
             return;
         }
         if (session.multi) {
+            if (name.view() == "NOSUCH") {
+                session.refused = true;
+                status(out, "-ERR unknown command");
+                return;
+            }
             let key = parts[1].view();
-            match (this.refusal(me, [key][..], false, true)) {
+            match (this.refusal(me, [key][..], session.asking, true)) {
                 Some(error) => {
                     session.refused = true;
                     status(out, error.view());
@@ -305,6 +323,9 @@ fn fakeSession(world: Arc<Mutex<FakeWorld>>, me: usize, stream: TcpStream) {
             var guard = world.get().lock();
             if (guard.data().nodes[me].down) {
                 return;
+            }
+            if (guard.data().nodes[me].silent) {
+                continue;
             }
             guard.data().answer(me, mut session, parts, mut out);
         }
@@ -353,7 +374,9 @@ impl FakeCluster {
                 data: Vector<RedisPair>.create(),
                 seen: Vector<String>.create(),
                 down: false,
+                silent: false,
                 replica: false,
+                names: null,
             })!;
             listeners.push(Arc<TcpListener>.create(listener)!)!;
         }

@@ -49,21 +49,45 @@ fn routesCommandsByTheirKeys() -> Result<void, TestFailure> {
     Check.equalText(routeName(["MULTI"][..]), "refused")?;
     Check.equalText(routeName(["SELECT", "1"][..]), "refused")?;
     Check.equalText(routeName(["SCAN", "0"][..]), "refused")?;
+    // They wait for the writes of the session they are sent on, which can't be told here.
+    Check.equalText(routeName(["WAIT", "1", "100"][..]), "refused")?;
+    Check.equalText(routeName(["WAITAOF", "1", "0", "100"][..]), "refused")?;
     return Ok();
 }
 
 @test
 fn readsClusterAndSentinelSettings() -> Result<void, TestFailure> {
     let c = RedisConfig.cluster(["redis://:pw@10.0.0.1:7000", "redis://10.0.0.2:7001"][..])!;
-    Check.isTrue(c.isCluster() && c.hasCredentials() && !c.isSentinel(), "c.isCluster() && c.hasCredentials() && !c.isSentinel()")?;
+    Check.isTrue(
+        c.isCluster() && c.hasCredentials() && !c.isSentinel(),
+        "c.isCluster() && c.hasCredentials() && !c.isSentinel()",
+    )?;
     Check.isTrue(c.clone()!.isCluster(), "c.clone()!.isCluster()")?;
-    Check.isTrue(RedisConfig.cluster([][..]) is Err(RedisError.Config), "RedisConfig.cluster([][..]) is Err(RedisError.Config)")?;
-    Check.isTrue(RedisConfig.cluster(["redis://10.0.0.1/2"][..]) is Err(RedisError.Config), "RedisConfig.cluster(['redis://10.0.0.1/2'][..]) is Err(Redis")?;
-    Check.isTrue(RedisConfig.cluster(["unix:///run/redis.sock"][..]) is Err(RedisError.Config), "RedisConfig.cluster(['unix:///run/redis.sock'][..]) is Err(R")?;
-    Check.isTrue(RedisConfig.cluster(["redis://a", "rediss://b"][..]) is Err(RedisError.Config), "RedisConfig.cluster(['redis://a', 'rediss://b'][..]) is Err(")?;
+    Check.isTrue(
+        RedisConfig.cluster([][..]) is Err(RedisError.Config),
+        "RedisConfig.cluster([][..]) is Err(RedisError.Config)",
+    )?;
+    Check.isTrue(
+        RedisConfig.cluster(["redis://10.0.0.1/2"][..]) is Err(RedisError.Config),
+        "RedisConfig.cluster(['redis://10.0.0.1/2'][..]) is Err(Redis",
+    )?;
+    Check.isTrue(
+        RedisConfig.cluster(["unix:///run/redis.sock"][..]) is Err(RedisError.Config),
+        "RedisConfig.cluster(['unix:///run/redis.sock'][..]) is Err(R",
+    )?;
+    Check.isTrue(
+        RedisConfig.cluster(["redis://a", "rediss://b"][..]) is Err(RedisError.Config),
+        "RedisConfig.cluster(['redis://a', 'rediss://b'][..]) is Err(",
+    )?;
     let s = RedisConfig.sentinel("mymaster", ["redis://:pw@10.0.0.1:26379"][..])!;
-    Check.isTrue(s.isSentinel() && !s.hasCredentials() && s.clone()!.isSentinel(), "s.isSentinel() && !s.hasCredentials() && s.clone()!.isSentin")?;
-    Check.isTrue(RedisConfig.sentinel("", ["redis://a"][..]) is Err(RedisError.Config), "RedisConfig.sentinel('', ['redis://a'][..]) is Err(RedisErro")?;
+    Check.isTrue(
+        s.isSentinel() && !s.hasCredentials() && s.clone()!.isSentinel(),
+        "s.isSentinel() && !s.hasCredentials() && s.clone()!.isSentin",
+    )?;
+    Check.isTrue(
+        RedisConfig.sentinel("", ["redis://a"][..]) is Err(RedisError.Config),
+        "RedisConfig.sentinel('', ['redis://a'][..]) is Err(RedisErro",
+    )?;
     return Ok();
 }
 
@@ -316,5 +340,173 @@ fn findsThePrimaryThroughSentinel() -> Result<void, TestFailure> {
     var expect = Expect.create();
     let outcome = Async.run(sentinelScenario(borrow servers, mut expect));
     servers.finish();
+    return expect.result(outcome);
+}
+
+async fn orderScenario(cluster: borrow FakeCluster, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(cluster.config(0))?;
+    await c.set("bar", "old")?;
+    // A command for every node runs after what is before it in the pipeline, and before what follows.
+    var p = RedisPipeline.create();
+    p.addParts(["SET", "foo", "1"][..])?;
+    p.addParts(["DBSIZE"][..])?;
+    p.addParts(["FLUSHDB"][..])?;
+    p.addParts(["SET", "foo", "2"][..])?;
+    p.addParts(["GET", "bar"][..])?;
+    p.addParts(["DBSIZE"][..])?;
+    let replies = await c.pipeline(p)?;
+    expect.that(replies.length == 6, "every reply");
+    expect.that(replies[1].integer() == Some(2), "counted after the first write");
+    expect.that(replies[4].isNull(), "flushed before the read");
+    expect.that(replies[5].integer() == Some(1), "counted after the last write");
+    expect.that(isText(borrow (await c.get("foo")?), "2"), "the write after FLUSHDB stays");
+    // So do the commands that were redirected before it.
+    cluster.give(12182, 0);
+    let moved = await c.pipeline(p)?;
+    expect.that(moved.length == 6 && moved[5].integer() == Some(1), "the order after MOVED");
+    expect.that(cluster.holds(0, "foo"), "the write after FLUSHDB stays on the new node");
+    expect.fails(await c.run(["WAIT", "1", "100"][..]), "Server:ERR", "WAIT refused");
+    return Ok();
+}
+
+@test
+fn keepsAPipelinesOrderAroundCommandsForEveryNode() -> Result<void, TestFailure> {
+    let cluster = FakeCluster.start(3);
+    var expect = Expect.create();
+    let outcome = Async.run(orderScenario(borrow cluster, mut expect));
+    cluster.finish();
+    return expect.result(outcome);
+}
+
+async fn movingScenario(cluster: borrow FakeCluster, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(cluster.config(0))?;
+    {
+        var guard = cluster.hold();
+        let world = guard.data();
+        world.movingSlot = Some(12182);
+        world.movingTo = 1;
+    }
+    var p = RedisPipeline.create();
+    p.addParts(["SET", "{foo}1", "a"][..])?;
+    p.addParts(["SET", "{foo}2", "b"][..])?;
+    expect.that((await c.transaction(p)?).length == 2, "a transaction while its slot moves");
+    expect.that(cluster.holds(1, "{foo}1") && cluster.holds(1, "{foo}2"), "on the node the slot moves to");
+    expect.that(cluster.sent(1, "ASKING") == 1 && cluster.sent(2, "MULTI") == 1, "one ASKING for the whole of it");
+    // The slot is still the first node's.
+    expect.that((await c.transaction(p)?).length == 2, "a second one");
+    expect.that(cluster.sent(2, "MULTI") == 2 && cluster.sent(1, "ASKING") == 2, "the map stays");
+    return Ok();
+}
+
+@test
+fn runsATransactionWhileItsSlotMoves() -> Result<void, TestFailure> {
+    let cluster = FakeCluster.start(3);
+    var expect = Expect.create();
+    let outcome = Async.run(movingScenario(borrow cluster, mut expect));
+    cluster.finish();
+    return expect.result(outcome);
+}
+
+async fn lostNodeScenario(cluster: borrow FakeCluster, expect: borrow mut Expect) -> Result<void, RedisError> {
+    var c = await RedisConnection.connect(cluster.config(0))?;
+    {
+        var guard = cluster.hold();
+        guard.data().nodes[2].down = true;
+    }
+    var p = RedisPipeline.create();
+    p.addParts(["SET", "foo", "1"][..])?;
+    expect.that(await c.transaction(p) is Err(_), "its node is down");
+    cluster.give(12182, 1);
+    expect.that((await c.transaction(p)?).length == 1, "a transaction after another node took over");
+    expect.that(cluster.holds(1, "foo"), "on that node");
+    return Ok();
+}
+
+@test
+fn readsTheMapAgainAfterANodeCouldNotBeReached() -> Result<void, TestFailure> {
+    let cluster = FakeCluster.start(3);
+    var expect = Expect.create();
+    let outcome = Async.run(lostNodeScenario(borrow cluster, mut expect));
+    cluster.finish();
+    return expect.result(outcome);
+}
+
+async fn silentSeedScenario(cluster: borrow FakeCluster, expect: borrow mut Expect) -> Result<void, RedisError> {
+    let first = cluster.url(0);
+    let second = cluster.url(1);
+    var config = RedisConfig.cluster([first.view(), second.view()][..])?;
+    config.connectTimeout(3000);
+    var c = await RedisConnection.connect(config)?;
+    await c.set("foo", "1")?;
+    expect.that(cluster.holds(2, "foo"), "connected through the second node");
+    return Ok();
+}
+
+@test
+fn passesOverASeedThatHangs() -> Result<void, TestFailure> {
+    let cluster = FakeCluster.start(3);
+    {
+        var guard = cluster.hold();
+        guard.data().nodes[0].silent = true;
+    }
+    var expect = Expect.create();
+    let outcome = Async.run(silentSeedScenario(borrow cluster, mut expect));
+    cluster.finish();
+    return expect.result(outcome);
+}
+
+async fn silentPrimaryScenario(servers: borrow FakeCluster, expect: borrow mut Expect) -> Result<void, RedisError> {
+    // Sentinel 2 still names node 0, which hangs; Sentinel 3 names node 1.
+    let first = servers.url(2);
+    let second = servers.url(3);
+    var config = RedisConfig.sentinel("mymaster", [first.view(), second.view()][..])?;
+    config.connectTimeout(3000);
+    var c = await RedisConnection.connect(config)?;
+    await c.set("foo", "1")?;
+    expect.that(servers.holds(1, "foo"), "on the primary the second Sentinel names");
+    return Ok();
+}
+
+@test
+fn passesOverAPrimaryThatHangs() -> Result<void, TestFailure> {
+    let servers = FakeCluster.start(4);
+    {
+        var guard = servers.hold();
+        let world = guard.data();
+        world.nodes[0].silent = true;
+        world.nodes[2].names = Some(0);
+        world.nodes[3].names = Some(1);
+        for (s in 0..16384) {
+            world.owners[s] = 1;
+        }
+    }
+    var expect = Expect.create();
+    let outcome = Async.run(silentPrimaryScenario(borrow servers, mut expect));
+    servers.finish();
+    return expect.result(outcome);
+}
+
+async fn demotedScenario(server: borrow FakeCluster, expect: borrow mut Expect) -> Result<void, RedisError> {
+    let url = server.url(0);
+    var c = await RedisConnection.connect(RedisConfig.parse(url.view())?)?;
+    var p = RedisPipeline.create();
+    p.addParts(["NOSUCH", "x"][..])?;
+    p.addParts(["SET", "foo", "1"][..])?;
+    expect.that(await c.transaction(p) is Err(RedisError.Server(_)), "a transaction with an unknown command");
+    expect.that(c.lastError() == "ERR unknown command", "the first error is the one kept");
+    expect.that(!c.isReusable(), "not reused: a later command got READONLY");
+    return Ok();
+}
+
+@test
+fn noticesADemotionBehindAnotherError() -> Result<void, TestFailure> {
+    let server = FakeCluster.start(1);
+    {
+        var guard = server.hold();
+        guard.data().nodes[0].replica = true;
+    }
+    var expect = Expect.create();
+    let outcome = Async.run(demotedScenario(borrow server, mut expect));
+    server.finish();
     return expect.result(outcome);
 }

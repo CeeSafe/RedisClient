@@ -2,12 +2,24 @@
 // primary, and finding it again after a failover.
 
 /// Asks each of `config`'s Sentinels in turn where the primary is, and connects to the first that says it is one. A
-/// Sentinel that doesn't answer gets its share of the connect timeout only, so that the next one is asked.
+/// Sentinel that doesn't answer, or that names a server that doesn't, gets its share of the connect timeout only, so
+/// that the next one is asked.
 async fn connectToPrimary(config: borrow RedisConfig) -> Result<RedisConnection, RedisError> {
     let sentinels = config.sentinelList();
+    let ms = config.connectMillisecond();
+    let deadline = deadlineAfter(ms);
     var failure = RedisError.Closed;
     for (i in 0..sentinels.length) {
-        match (await primaryFrom(config, borrow sentinels[i], sentinels.length)) {
+        let found = if (ms == 0) {
+            await primaryFrom(config, borrow sentinels[i], sentinels.length)
+        } else {
+            await Async.timeout(
+                shareUntil(deadline, sentinels.length - i),
+                RedisError.Timeout,
+                async () => await primaryFrom(config, borrow sentinels[i], sentinels.length),
+            )
+        };
+        match (found) {
             Ok(connection) => { return Ok(connection); }
             Err(RedisError.OutOfMemory) => { return Err(RedisError.OutOfMemory); }
             Err(RedisError.Io(AsyncError.Cancelled)) => { return Err(RedisError.Io(AsyncError.Cancelled)); }

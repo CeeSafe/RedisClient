@@ -153,6 +153,12 @@ async fn realMigration(
     p.addParts(["GET", "{foo}new"][..])?;
     let replies = await asked.pipeline(p)?;
     expect.that(replies.length == 2 && valueIs(borrow replies[1], "2"), "ASK was followed");
+    // A transaction on a key that isn't on the source goes there whole.
+    var both = RedisPipeline.create();
+    both.addParts(["SET", "{foo}whole", "4"][..])?;
+    both.addParts(["GET", "{foo}whole"][..])?;
+    let ran = await c.transaction(both)?;
+    expect.that(ran.length == 2 && valueIs(borrow ran[1], "4"), "ASK was followed by a transaction");
     var port = String.create();
     port.format("{}", nodes[1].port)!;
     let moved = await ask(borrow nodes[2], ["MIGRATE", "127.0.0.1", port.view(), "foo", "0", "5000"][..])?;
@@ -164,8 +170,9 @@ async fn realMigration(
     // The connection's map is old: MOVED.
     await c.set("foo", "3")?;
     expect.that(await holdsValue(borrow nodes[1], "foo", "3"), "MOVED was followed");
-    let both = await c.mget(["foo", "{foo}new"][..])?;
-    expect.that(isText(borrow both[0], "3") && isText(borrow both[1], "2"), "both on the new node");
+    let all = await c.mget(["foo", "{foo}new", "{foo}whole"][..])?;
+    expect.that(isText(borrow all[0], "3") && isText(borrow all[1], "2"), "both on the new node");
+    expect.that(isText(borrow all[2], "4"), "the transaction's key on the new node");
     return Ok();
 }
 

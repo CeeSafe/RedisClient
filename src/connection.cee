@@ -572,13 +572,15 @@ public struct RedisConnection {
         var refused = false;
         var at: usize = 0;
         for (r in replies.view()) {
-            if (r.isError() && at + 1 < replies.length && !refused) {
-                // MULTI itself refused (inside another MULTI), or a command refused while queuing.
-                this.message.clear();
-                allocated(this.message.extend(r.bytes()!))?;
-                refused = true;
-                if (RedisErrors.kindOf(r.bytes()!) is ServerErrorKind.ReadOnly) {
+            if (r.isError()) {
+                if (tellsOfDemotion(r.bytes()!)) {
                     this.demoted = true;
+                }
+                if (at + 1 < replies.length && !refused) {
+                    // MULTI itself refused (inside another MULTI), or a command refused while queuing.
+                    this.message.clear();
+                    allocated(this.message.extend(r.bytes()!))?;
+                    refused = true;
                 }
             }
             at += 1;
@@ -596,7 +598,15 @@ public struct RedisConnection {
             return Err(RedisError.Server(kind));
         }
         match (result.intoItems()) {
-            Some(items) => { return Ok(items); }
+            Some(items) => {
+                // A script's write is refused only when it runs.
+                for (item in items.view()) {
+                    if (item.isError() && tellsOfDemotion(item.bytes()!)) {
+                        this.demoted = true;
+                    }
+                }
+                return Ok(items);
+            }
             null => { return Err(RedisError.UnexpectedReply); }
         }
     }
@@ -737,4 +747,14 @@ public struct RedisConnection {
     fn markSubscribed(borrow mut this) {
         this.tainted = true;
     }
+}
+
+/// Whether an error reply's message says that the server is a replica: `READONLY`, or an `EXEC` refused for it,
+/// `EXECABORT Transaction discarded because of: READONLY …`.
+fn tellsOfDemotion(message: Slice<u8>) -> bool {
+    if (RedisErrors.kindOf(message) is ServerErrorKind.ReadOnly) {
+        return true;
+    }
+    let text = StringView.fromUtf8(message) ?? { return false; };
+    return text.startsWith("EXECABORT ") && text.contains("because of: READONLY");
 }

@@ -89,14 +89,17 @@ let released = await c.runScript(release, ["lock:report"][..], ["token-1"][..])?
   hash slots and at most one session with each node, opened when first needed, sends each command to its key's node,
   and follows `MOVED`, `ASK`, `TRYAGAIN` and a failover's `READONLY`. `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` and
   `TOUCH` over several slots are divided (and so aren't atomic); `FLUSHDB`, `DBSIZE`, `KEYS` and `SCRIPT LOAD` go to
-  every primary; `RedisScan` walks each. A pipeline is divided between the nodes, one node after another. A
-  `transaction` needs its keys in one slot (`{user:1}:name`; `RedisCluster.slotOf(key)`). Other commands over several
-  slots fail with `CROSSSLOT`, and those that need one server's session (`MULTI`, `WATCH`, `SELECT`, `CLIENT SETNAME`,
-  a raw `SCAN`) with `ERR`. A command whose session was lost partway may have run, so it fails and isn't sent again;
-  the next one reads the map anew. Replicas are never read from.
+  every primary; `RedisScan` walks each. A pipeline is divided between the nodes, one node after another, so its
+  commands on one slot run in order; one for every primary runs after all that are before it and before all that
+  follow. A `transaction` needs its keys in one slot (`{user:1}:name`; `RedisCluster.slotOf(key)`). Other commands
+  over several slots fail with `CROSSSLOT`, and those that need one server's session (`MULTI`, `WATCH`, `SELECT`,
+  `CLIENT SETNAME`, `WAIT`, `WAITAOF`, a raw `SCAN`) with `ERR`. A command whose session was lost partway may have
+  run, so it fails and isn't sent again; the next one reads the map anew. Replicas are never read from.
 - **Sentinel.** `RedisConfig.sentinel("mymaster", ["redis://10.0.0.1:26379"][..])?` asks the Sentinels for the primary
-  at each connect, and checks its `ROLE`. The URLs' credentials and TLS are the Sentinels'; set the primary's on the
-  result. A connection that got `READONLY` isn't reused, so a pool finds the new primary after a failover.
+  at each connect, and checks its `ROLE`. The Sentinels share the connect timeout, as a cluster's nodes do at the
+  first connect, so one that hangs, or that names a server that does, is passed over. The URLs' credentials and TLS
+  are the Sentinels'; set the primary's on the result. A connection that got `READONLY` isn't reused, so a pool finds
+  the new primary after a failover.
 - **Errors.** `RedisError` is `Io`, `Tls`, `OutOfMemory`, `Server(kind)`, `Auth(kind)`, `Timeout`, `Protocol`,
   `UnexpectedReply`, `NotText`, `Closed`, `Broken`, `Config`, `TooLarge` or `TransactionAborted`. `ServerErrorKind`
   names the first word of an error reply: `WRONGTYPE`, `NOSCRIPT`, `NOAUTH`, `WRONGPASS`, `NOPERM`, `BUSY`,
