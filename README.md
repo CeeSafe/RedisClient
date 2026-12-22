@@ -109,8 +109,6 @@ let released = await c.runScript(release, ["lock:report"][..], ["token-1"][..])?
 ## Not yet
 
 - Reading from a cluster's replicas, and sending a pipeline's parts to several nodes at once.
-- Cluster and Sentinel were tested against fake nodes (`tests/fake_cluster.cee`), never against a real cluster or a
-  real Sentinel.
 - Sharded pub/sub (`SSUBSCRIBE`) messages arrive as messages, but `ssubscribe` has no helper.
 - Retrying a command on a pooled connection the server closed while it sat idle for less than `idleLimit`: that
   command fails (`Closed` or `Io`) and the next lease opens a fresh connection.
@@ -120,6 +118,7 @@ let released = await c.runScript(release, ["lock:report"][..], ["token-1"][..])?
 
 ```sh
 ceesafec test --jobs 2                     # unit tests, and live tests if /usr/bin/redis-server is installed
+REDIS_SERVER=/path/to/redis-server ceesafec test --jobs 2   # live tests with another redis-server
 ceesafec test --jobs 2 --sweep cancel
 ```
 
@@ -146,7 +145,12 @@ temporary directory, and stops it when the test ends. Without redis-server they 
 - **Pool:** reuse and the cases that drop a connection; 12 tasks over 4 workers sharing 3 connections; cancelled
   acquires; recovery after the server restarts.
 - **TLS:** a CA and server certificate made with `openssl` in the test's directory, checked by host name and by IP
-  address; the public roots and a wrong name refused; `#insecure`; RESP2 and the pool over TLS.
+  address; the public roots and a wrong name refused; `#insecure`; RESP2 and the pool over TLS. The server must be
+  built with TLS; `OPENSSL` names another `openssl` than `/usr/bin/openssl`.
+- **Cluster:** three primaries and a replica: commands, `SCAN`, pipelines and scripts over all of them, a slot that
+  moves under an open connection (`ASK`, `MOVED`), a handover to the replica, and a primary that is killed.
+- **Sentinel:** a Sentinel that is down, a service none knows, and a failover to the replica. `tests/cluster.cee` has
+  the cases that real servers don't give on demand, against fake nodes.
 
 A live test that panics (as under `--sweep alloc`, where the test harness's own allocations fail) leaves its
 redis-server running.
